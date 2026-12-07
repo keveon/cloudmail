@@ -573,7 +573,7 @@ npx wrangler vectorize create-metadata-index cloudmail-semantic --property-name=
 
 ## Mail apps (Exchange ActiveSync)
 
-Phone and desktop mail apps connect over Exchange ActiveSync (EAS), mail over HTTPS. There is no IMAP or SMTP server: Workers serve HTTP, and EAS is the mail protocol that runs over it.
+The iPhone, iPad and Android mail apps connect over Exchange ActiveSync (EAS), mail over HTTPS. There is no IMAP or SMTP server: Workers serve HTTP, and EAS is the mail protocol that runs over it. Apple Mail on a Mac, the new Outlook and Thunderbird can't connect.
 
 **Connecting.** Each person makes an app password for one mailbox at Settings → Account & security → App passwords. In the mail app, add an Exchange account: the email address is the mailbox, the password is the app password, and the server is this deployment's host (for example `mail.example.com`). Autodiscover answers at `/autodiscover/autodiscover.xml` on the app's own host. Apps that look up `autodiscover.<domain>` first need the server typed in by hand. An administrator can turn app passwords off for everyone with "Allow app passwords" in Settings → Users & invites.
 
@@ -585,9 +585,17 @@ Phone and desktop mail apps connect over Exchange ActiveSync (EAS), mail over HT
 
 **Push and cost.** A waiting request (Ping) runs in the Worker. The mailbox's Durable Object wakes it over a hibernating WebSocket when mail changes, and the Worker checks the mailbox at most every 2 minutes as a backstop. The heartbeat a device asks for must be 60 to 900 seconds. Each wait makes a few subrequests per minute: fine on Workers Paid, but a Free account's 50 subrequests per request can end a long wait early, and the device then simply asks again.
 
-**Bodies.** The app stores each body once, as HTML or plain text, and does not keep the original MIME. A device that asks for MIME gets the message rebuilt from its stored parts: the same headers, body and attachments, not the same bytes.
+**Bodies.** The app stores each body once, as HTML or plain text. Since 1.8.0 it also keeps the original bytes of inbound and imported mail (see [Original messages and storage](#original-messages-and-storage)), but a device that asks for MIME still gets the message rebuilt from its stored parts: the same headers, body and attachments, not the same bytes.
 
 **Microsoft's patents.** Microsoft publishes the EAS specifications and states that it holds patents on the protocol. Microsoft licenses EAS to client makers; whether running an EAS server needs a licence is a question for your own counsel. Open-source EAS servers (Z-Push, grommunio-sync, SOGo) have been published for many years.
+
+## Original messages and storage
+
+**Originals.** Since 1.8.0 every inbound and imported message keeps its original bytes in R2, at `raw/<message-id>.eml`, exactly as received. Download one from the message's **Download original** button, `GET /api/v1/mailboxes/:id/emails/:emailId/original`, or `cloudmail mail original <message-id>`. Mail this app sent and mail received before 1.8.0 has none; the button then builds a `.eml` from the stored parts, and the API answers `404` with `stored_original: false`. An original is deleted with its message: deleting from Trash or Spam, Empty Trash, the bin's retention sweep and deleting the mailbox all remove it.
+
+**Storage.** Each mailbox is one Durable Object, and its database holds at most 10 GB on Workers Paid. Message text, headers and the search index count toward that; attachments and originals are in R2 and don't. At the limit new mail can't be stored. Settings → mailbox → Storage shows the database size against the limit, and warns from 8 GB (80%) and urgently from 9.5 GB. The same numbers come from `GET /api/v1/mailboxes/:id/storage` and `cloudmail mailbox storage`.
+
+**Cost.** Originals roughly double what R2 stores for inbound mail. R2 charges about $0.015 per GB-month after the free 10 GB, so 10 GB of extra originals costs about $0.15 a month.
 
 ## Rate limits
 

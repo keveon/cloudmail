@@ -24,6 +24,46 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.8.0 - 2026-12-07
+
+### Added
+
+- **Original messages are kept.** Every message that arrives or is imported
+  now keeps its original bytes in R2. **Download original** on a message
+  gives you exactly what was received, and so do the API
+  (`GET /api/v1/mailboxes/:id/emails/:emailId/original`), the SDKs and
+  `cloudmail mail original`. Mail you sent, and mail received before this
+  release, has no stored original, and the button still builds a `.eml`
+  from the stored parts as before. Deleting a message for good deletes its
+  original too.
+- **Mailbox storage.** Settings → mailbox → Storage shows how much of the
+  mailbox's 10 GB database is used, with a warning from 80%, plus the R2
+  space taken by attachments and originals. The numbers are also at
+  `GET /api/v1/mailboxes/:id/storage` and `cloudmail mailbox storage`.
+
+## 1.7.0 - 2026-12-07
+
+### Changed
+
+- **Messages can be up to 25 MiB.** Cloudflare Email Service raised its
+  limit from 5 MiB to 25 MiB per message, attachments included, and
+  cloudmail now allows the same. Because attachments grow by about a third
+  when encoded, the files on one message can total about 18 MiB. The
+  composer, the API, the MCP tools, forwarding and mail apps over Exchange
+  ActiveSync all use the new limit. Domains that send through Amazon SES or
+  Resend keep their 40 MB limit.
+
+## 1.6.4 - 2026-12-07
+
+### Fixed
+
+- **The app and the docs name the mail apps that connect.** Settings → App
+  passwords, the README and the reference said Outlook and Thunderbird could
+  connect over Exchange ActiveSync. They can't. The iPhone, iPad and Android
+  mail apps connect, for mail only. Apple Mail on a Mac, the new Outlook and
+  Thunderbird can't connect, because there is no IMAP or SMTP server. Nothing
+  in the app's behaviour changed.
+
 ## 1.6.3 - 2026-12-04
 
 ### Fixed
