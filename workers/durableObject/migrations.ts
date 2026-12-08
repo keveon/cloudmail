@@ -3,6 +3,8 @@
 
 import { EAS_MIGRATION_SQL } from "./eas";
 import { PUSH_QUEUE_MIGRATION_SQL } from "./push-queue";
+import { CALENDAR_MIGRATION_SQL } from "./calendar";
+import { EAS_PIM_MIGRATION_SQL } from "./eas-pim";
 
 export interface Migration {
 	name: string;
@@ -1513,5 +1515,46 @@ export const mailboxMigrations: Migration[] = [
                 created_at INTEGER NOT NULL
             );
         `),
+	},
+	{
+		/**
+		 * The original message bytes, kept in R2 at `rawMessageKey(id)`
+		 * (`raw/<emailId>.eml`) for inbound and imported mail. `raw_size` is
+		 * their length, and NULL means no original is stored: mail from before
+		 * this migration, and mail this app sent (the provider builds those
+		 * bytes). Readers then rebuild the message from its stored parts. The
+		 * key is derived from the id, so every path that deletes a row can
+		 * delete the blob without a lookup. See `../lib/raw-message.ts`.
+		 *
+		 * Append-only.
+		 */
+		name: "52_raw_message",
+		sql: txn(`ALTER TABLE emails ADD COLUMN raw_size INTEGER;`),
+	},
+	{
+		/**
+		 * Calendars and contacts: CalDAV and CardDAV collections, their events
+		 * and cards, and the per-collection change counter sync tokens are made
+		 * of. The stored ICS and vCard text is the source of truth; the other
+		 * columns are read out of it for listing. See `./calendar.ts`.
+		 *
+		 * 53 and 54 are reserved for other work in flight. Append-only.
+		 */
+		name: "55_calendar_contacts",
+		sql: txn(CALENDAR_MIGRATION_SQL),
+	},
+	{
+		/**
+		 * ActiveSync Calendar and Contacts folders (`./eas-pim.ts`). What a
+		 * device holds is no longer only mail, so `eas_items` and `eas_pending`
+		 * name an item, not an email: the folder id says which kind (`cal.…`
+		 * and `book.…` are calendars and address books). `eas_client_ids`
+		 * remembers the item a device's Add made, so a repeated Add whose
+		 * answer was lost does not store a second copy.
+		 *
+		 * Append-only.
+		 */
+		name: "56_eas_calendar_contacts",
+		sql: txn(EAS_PIM_MIGRATION_SQL),
 	},
 ];

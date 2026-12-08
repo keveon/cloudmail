@@ -38,7 +38,7 @@ const FRIENDLY: Record<string, string> = {
 	E_FIELD_MISSING: "The message is missing a recipient, sender or subject.",
 	E_TOO_MANY_RECIPIENTS: "Too many recipients. Cloudflare allows at most 50 across To, Cc and Bcc.",
 	E_TOO_MANY_ATTACHMENTS: "Too many attachments. Cloudflare allows at most 32 per message.",
-	E_CONTENT_TOO_LARGE: "The message is too large. The limit is 5 MiB including attachments.",
+	E_CONTENT_TOO_LARGE: "The message is too large. The limit is 25 MiB including attachments, and attachments grow by about a third when encoded.",
 	E_SENDER_NOT_VERIFIED: "This sending address isn't verified with Cloudflare Email Service yet.",
 	E_SENDER_DOMAIN_NOT_AVAILABLE:
 		"This domain isn't set up for sending in Cloudflare Email Service. Onboard it in the Cloudflare dashboard.",
@@ -61,6 +61,7 @@ const FRIENDLY: Record<string, string> = {
 	E_HEADERS_TOO_LARGE: "The message headers were larger than Cloudflare allows (16 KB in total).",
 	E_HEADERS_TOO_MANY: "The message had more custom headers than Cloudflare allows (20).",
 	E_ATTACHMENT_BLOCKED: "An attachment's file type isn't accepted by the sending provider. Zip it or send a link instead.",
+	E_ATTACHMENT_INVALID: "An attachment's content is not base64-encoded. Encode the file as base64 and try again.",
 	E_TOO_MANY_PARTS: "The message has too many attachments for the sending provider (500 MIME parts at most).",
 	E_PROVIDER_NOT_CONFIGURED:
 		"This domain is set to send through Amazon SES or Resend, but its settings are incomplete. Fix them in Settings → Domains → Sending.",

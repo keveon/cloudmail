@@ -6,10 +6,12 @@ import { cors } from "hono/cors";
 import PostalMime from "postal-mime";
 import { z } from "zod";
 import { sendEmail } from "./email-sender";
+import { MAILBOX_DATABASE_LIMIT_BYTES } from "../shared/mailbox-storage";
 import {
 	canServeInline,
 	storeAttachments,
 	attachmentKey,
+	rawMessageKey,
 	sanitizeAttachmentFilename,
 	type StoredAttachment,
 } from "./lib/attachments";
@@ -156,6 +158,8 @@ import { analyticsRoutes } from "./routes/analytics";
 import { usageRoutes } from "./routes/usage";
 import { sendingHealthRoutes } from "./routes/sending-health";
 import { FOLLOWUP_SEND_PATHS, followupRoutes, followupSendHook } from "./routes/followups";
+import { calendarRoutes } from "./routes/calendar";
+import { applyInboundReplies, type CalendarMailStub } from "./lib/calendar-mail";
 import { assistantRoutes } from "./routes/assistant";
 import { productRoutes } from "./routes/products";
 import { privacyRoutes } from "./routes/privacy";
@@ -703,6 +707,9 @@ app.on(
 		// Index status: counts only, but it is about the mailbox's mail.
 		"/api/v1/mailboxes/:mailboxId/semantic",
 		"/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId",
+		"/api/v1/mailboxes/:mailboxId/emails/:id/original",
+		// Sizes only, but of the mailbox's mail.
+		"/api/v1/mailboxes/:mailboxId/storage",
 		// Every other way to get a message, or a list of them, out of the mailbox.
 		"/api/v1/mailboxes/:mailboxId/labels/:labelId/emails",
 		"/api/v1/mailboxes/:mailboxId/emails/:id/labels",
@@ -720,8 +727,33 @@ app.on(
 		// left off this list — a grant with `read` revoked could otherwise download
 		// the whole mailbox while being refused a single message.
 		"/api/v1/mailboxes/:mailboxId/export",
+		// Calendars and contacts are mailbox data, read like its mail.
+		"/api/v1/mailboxes/:mailboxId/calendars",
+		"/api/v1/mailboxes/:mailboxId/events",
+		"/api/v1/mailboxes/:mailboxId/events/:eventId",
+		"/api/v1/mailboxes/:mailboxId/address-books",
+		"/api/v1/mailboxes/:mailboxId/contacts",
+		"/api/v1/mailboxes/:mailboxId/contacts/:contactId",
+		"/api/v1/mailboxes/:mailboxId/directory",
+		"/api/v1/mailboxes/:mailboxId/recipient-suggestions",
+		// The answer this mailbox gave an invitation: about one message.
+		"/api/v1/mailboxes/:mailboxId/emails/:id/rsvp",
 	],
 	requireCapability("read"),
+);
+
+// Changing calendars and contacts is organising, the tier of folders and labels.
+app.on(
+	["POST", "PATCH", "DELETE"],
+	[
+		"/api/v1/mailboxes/:mailboxId/calendars",
+		"/api/v1/mailboxes/:mailboxId/calendars/:calendarId",
+		"/api/v1/mailboxes/:mailboxId/events",
+		"/api/v1/mailboxes/:mailboxId/events/:eventId",
+		"/api/v1/mailboxes/:mailboxId/contacts",
+		"/api/v1/mailboxes/:mailboxId/contacts/:contactId",
+	],
+	requireCapability("organise"),
 );
 
 /**
@@ -745,6 +777,9 @@ app.on(
 		"/api/v1/mailboxes/:mailboxId/emails/:id/reply",
 		"/api/v1/mailboxes/:mailboxId/emails/:id/forward",
 		"/api/v1/mailboxes/:mailboxId/scheduled-sends",
+		// An RSVP and an invitation are mail from the mailbox.
+		"/api/v1/mailboxes/:mailboxId/emails/:id/rsvp",
+		"/api/v1/mailboxes/:mailboxId/events/:eventId/invite",
 	],
 	requireSend,
 );
@@ -2406,7 +2441,7 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 		);
 	}
 	const onBehalfOf = attribution.mode === "onBehalfOf" ? attribution.sender : null;
-	// Email Service's per-message limits (50 recipients, 32 attachments, 5 MiB,
+	// Email Service's per-message limits (50 recipients, 32 attachments, 25 MiB,
 	// header allowlist), checked before anything is stored or sent.
 	const outgoingHeaders = {
 		...buildOutgoingHeaders({
@@ -3971,6 +4006,63 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 	return new Response(obj.body, { headers });
 });
 
+/**
+ * The message as it arrived: the original bytes for inbound and imported mail
+ * (migration 52). 404 with `stored_original: false` when there is none, which
+ * is the case for mail this app sent and mail from before originals were kept;
+ * the app then builds a `.eml` from the stored parts instead.
+ *
+ * Served as `message/rfc822` with an attachment disposition and `nosniff`, so
+ * a browser downloads the file rather than rendering sender-written HTML in
+ * this origin.
+ */
+app.get("/api/v1/mailboxes/:mailboxId/emails/:id/original", async (c: AppContext) => {
+	const id = c.req.param("id")!;
+	const meta = await c.var.mailboxStub.originalInfo(id);
+	const size = meta?.size ?? null;
+	if (size === null) {
+		return c.json({ error: "No original is stored for this message", stored_original: false }, 404);
+	}
+	/**
+	 * A message with a blocked part is not handed out whole: its original
+	 * carries the executable the attachment route refuses (403), and opening
+	 * the `.eml` in a mail client would bring it back. Same answer, same
+	 * reason. The original is still kept, for backups and restores.
+	 */
+	if (await c.var.mailboxStub.hasBlockedAttachment(id)) {
+		return c.json(
+			{
+				error: "This message has an attachment that was blocked because its file type can run code on your computer, so its original isn't offered for download.",
+				blocked: true,
+				stored_original: true,
+			},
+			403,
+		);
+	}
+	const obj = await c.env.BUCKET.get(rawMessageKey(id));
+	if (!obj) return c.json({ error: "Original file not found", stored_original: false }, 404);
+	const headers = new Headers();
+	headers.set("Content-Type", "message/rfc822");
+	headers.set("Content-Length", String(obj.size));
+	// Named after the subject, as the app's rebuilt download is; the server's
+	// header wins over the link's `download` name.
+	const base = (meta?.subject || "").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "message";
+	headers.set("Content-Disposition", `attachment; filename="${base}.eml"`);
+	headers.set("Cache-Control", "private, max-age=31536000, immutable");
+	headers.set("X-Content-Type-Options", "nosniff");
+	return new Response(obj.body, { headers });
+});
+
+/**
+ * How much this mailbox stores. `database_bytes` is what counts toward the
+ * Durable Object limit (`database_limit_bytes`); attachments and originals
+ * are in R2, which has no per-mailbox limit.
+ */
+app.get("/api/v1/mailboxes/:mailboxId/storage", async (c: AppContext) => {
+	const usage = await c.var.mailboxStub.storageUsage();
+	return c.json({ ...usage, database_limit_bytes: MAILBOX_DATABASE_LIMIT_BYTES });
+});
+
 // -- Receive inbound email ------------------------------------------
 
 /**
@@ -4443,6 +4535,20 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		}
 	}
 
+	/**
+	 * The original bytes, as received, so the message can be handed back
+	 * unchanged: a download, a mail app over IMAP, a backup. Each member of a
+	 * group gets its own copy under its own row id: the key is derived from the
+	 * id so every delete path can remove it, and a shared object would need
+	 * reference counting. Written immediately before the row, so a stored row
+	 * never points at a missing original and nothing else can fail in between.
+	 */
+	const writtenKeys = [
+		rawMessageKey(messageId),
+		...attachmentData.filter((a) => !a.blocked).map((a) => attachmentKey(messageId, a.id, a.filename)),
+	];
+	try {
+	await env.BUCKET.put(rawMessageKey(messageId), rawEmail);
 	await stub.createEmail(targetFolder, {
 		id: messageId, subject: parsedEmail.subject || "",
 		sender: (parsedEmail.from?.address || "").toLowerCase(), recipient: allRecipients.join(", "),
@@ -4464,11 +4570,33 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		spam_score: spamVerdict?.score ?? null,
 		spam_signals: spamVerdict ? serializeSpamSignals(spamVerdict.signals) : null,
 		security_warnings: securityWarnings,
+		raw_size: rawEmail.byteLength,
 	}, attachmentData,
 	// The `message.received` event, stored with the row. Not for blocked
 	// senders: the user asked never to see them. Other spam is sent, flagged
 	// `spam: true`, so receivers can filter.
 	senderBlocked ? undefined : { eventId: input.eventId, mailbox: mailboxId, deliveredTo: route.deliveredTo, via: input.via });
+	} catch (e) {
+		/**
+		 * The blobs are under this attempt's fresh row id, and a retry mints a
+		 * new one, so if the row never landed nothing would ever name them.
+		 * But a throw does not prove that: `createEmail` commits and then arms
+		 * alarms, and the RPC can fail after the commit. Deleting then would
+		 * strip a stored message of its attachments for good, because the
+		 * retry stops at the duplicate check. So the mailbox is asked first,
+		 * and the blobs are kept unless it answers that the row is absent.
+		 */
+		const landed = await stub.rawSize(messageId).then(
+			(size) => size !== null,
+			() => true,
+		);
+		if (!landed) {
+			await env.BUCKET.delete(writtenKeys).catch((err: unknown) =>
+				console.error(`Cleanup after a failed delivery to ${mailboxId} failed:`, (err as Error).message),
+			);
+		}
+		throw e;
+	}
 
 	/**
 	 * Licence locked: the message is stored (above) with its rule folder and
@@ -4595,6 +4723,30 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 			`Bounce correlation failed for ${mailboxId}:`,
 			(e as Error).message,
 		);
+	}
+
+	/**
+	 * Calendar answers (iTIP REPLY, RFC 5546): set the attendee's PARTSTAT on
+	 * the event this mailbox organises. Only from an authenticated sender, and
+	 * `applyInboundReplies` believes an answer only from the attendee's own
+	 * address, so a forged From cannot mark someone as attending. Background,
+	 * never throws. See ./lib/calendar-mail.ts.
+	 */
+	if (!licenceLocked && !senderBlocked && trust.authenticated && senderAddress) {
+		const replyPart = (parsedEmail.attachments ?? []).find((att) => {
+			const type = (att.mimeType ?? "").toLowerCase();
+			return type.startsWith("text/calendar") || type.startsWith("application/ics") || /\.ics$/i.test(att.filename ?? "");
+		});
+		if (replyPart) {
+			const text = typeof replyPart.content === "string" ? replyPart.content : new TextDecoder().decode(replyPart.content);
+			if (text.length <= 512 * 1024 && /METHOD:REPLY/i.test(text)) {
+				ctx.waitUntil(
+					applyInboundReplies(stub as unknown as CalendarMailStub, mailboxId, senderAddress, text).catch((e) =>
+						console.error(`Calendar reply for ${mailboxId} failed:`, (e as Error).message),
+					),
+				);
+			}
+		}
 	}
 
 	// Feedback-loop (ARF) spam complaints: a permanent `complaint` suppression for
@@ -5139,6 +5291,8 @@ app.route("/", analyticsRoutes);
 app.route("/", usageRoutes);
 // Follow-up reminders: awaiting-reply list, set and cancel. See ./routes/followups.ts.
 app.route("/", followupRoutes);
+// Calendars, events, contacts and the directory. See ./routes/calendar.ts.
+app.route("/", calendarRoutes);
 // AI thread summaries and the daily brief. See workers/routes/assistant.ts.
 app.route("/", assistantRoutes);
 // Products (per-domain identity) and the unified inbox. See ./routes/products.ts.

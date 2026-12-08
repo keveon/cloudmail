@@ -119,6 +119,7 @@ var operationCommands = map[string]string{
 	"saveDraft":          "draft create",
 	"listEmails":         "mail list",
 	"getEmail":           "mail get",
+	"getEmailOriginal":   "mail original",
 	"sendEmail":          "mail send",
 	"replyToEmail":       "mail reply",
 	"forwardEmail":       "mail forward",
@@ -149,6 +150,25 @@ var operationCommands = map[string]string{
 	"getFollowup":    "followup get",
 	"setFollowup":    "followup set",
 	"cancelFollowup": "followup cancel",
+
+	// Calendars and contacts
+	"listCalendars":        "calendar list",
+	"createCalendar":       "calendar create",
+	"updateCalendar":       "calendar rename",
+	"deleteCalendar":       "calendar remove",
+	"listEvents":           "calendar events",
+	"getEvent":             "calendar get",
+	"createEvent":          "calendar add",
+	"updateEvent":          "calendar update",
+	"deleteEvent":          "calendar delete",
+	"listAddressBooks":     "contact books",
+	"listContacts":         "contact list",
+	"getContact":           "contact get",
+	"createContact":        "contact add",
+	"updateContact":        "contact update",
+	"deleteContact":        "contact delete",
+	"searchDirectory":      "contact directory",
+	"sendEventInvitations": "calendar invite",
 
 	// Import
 	"createImport":     "import mbox",
@@ -181,15 +201,15 @@ var operationCommands = map[string]string{
 	"refreshLicence": "licence refresh",
 
 	// Mailboxes, me and config
-	"listMailboxes":   "mailbox list",
-	"getMailbox":      "mailbox get",
-	"createMailbox":   "mailbox create",
-	"updateMailbox":   "mailbox settings",
-	"deleteMailbox":   "mailbox delete",
-	"getMailboxState": "mailbox watch",
-	"getMe":           "auth whoami",
-	"getConfig":       "auth deployment",
-	"getSystemStatus": "status",
+	"listMailboxes":    "mailbox list",
+	"getMailbox":       "mailbox get",
+	"createMailbox":    "mailbox create",
+	"updateMailbox":    "mailbox settings",
+	"deleteMailbox":    "mailbox delete",
+	"getMailboxState":  "mailbox watch",
+	"getMe":            "auth whoami",
+	"getConfig":        "auth deployment",
+	"getSystemStatus":  "status",
 	"getSystemUpdates": "updates",
 
 	// Migration
@@ -261,6 +281,7 @@ var operationCommands = map[string]string{
 	"searchEmails":       "mail search",
 	"searchAllMailboxes": "mail search",
 	"getSemanticStatus":  "mailbox semantic",
+	"getMailboxStorage":  "mailbox storage",
 
 	// Sending health
 	"listSendingHealth":     "sending health",
@@ -354,6 +375,9 @@ var operationExclusions = map[string]string{
 	"revertCloudflareChange":     "the server requires a browser session re-confirmed by password or passkey in the last 15 minutes",
 	"deleteFollowup":             "REST alias of cancelFollowup, which `followup cancel` calls",
 	"replaceWebhookFields":       "PUT alias of updateWebhook (PATCH), which `webhook update` calls",
+	"rsvpInvitation":             "the server requires a signed-in browser session (person_required)",
+	"getInvitationAnswer":        "the web invitation card's own state; `calendar get` shows the attendee statuses",
+	"suggestRecipients":          "address-field suggestions for the web composer; `contact list` and `contact directory` search the same data",
 }
 
 func loadOperationIDs(t *testing.T) []string {

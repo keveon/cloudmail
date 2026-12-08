@@ -130,6 +130,8 @@ class Cloudmail:
         self.signatures = _r.SignaturesResource(self)
         self.snooze = _r.SnoozeResource(self)
         self.followups = _r.FollowupsResource(self)
+        self.calendar = _r.CalendarResource(self)
+        self.contacts = _r.ContactsResource(self)
         self.triage = _r.TriageResource(self)
         self.screener = _r.ScreenerResource(self)
         self.scheduled_sends = _r.ScheduledSendsResource(self)
@@ -543,6 +545,10 @@ class MailResource(_Resource):
         path = f"{_mb(mailbox)}/emails/{_seg(email_id)}/attachments/{_seg(attachment_id)}"
         return self._client._download(path, params={"disposition": disposition}, dest=dest)
 
+    def original(self, mailbox: str, email_id: str, *, dest: Optional[Any] = None) -> Optional[bytes]:
+        """getEmailOriginal: the message as it arrived, or streamed into the binary file `dest`."""
+        return self._client._download(f"{_mb(mailbox)}/emails/{_seg(email_id)}/original", dest=dest)
+
     def bulk(self, mailbox: str, action: str, ids: Sequence[str], **fields: Any) -> Dict[str, Any]:
         """bulkEmailAction: one action (read, unread, star, move, label, trash, delete, ...) on many messages."""
         body = _clean({"action": action, "ids": list(ids), **fields})
@@ -649,6 +655,10 @@ class MailboxesResource(_Resource):
     def export(self, mailbox: str, *, dest: Optional[Any] = None) -> Optional[bytes]:
         """exportMailbox: every message as mbox. Pass a binary file as `dest` to stream it."""
         return self._client._download(f"{_mb(mailbox)}/export", dest=dest)
+
+    def storage(self, mailbox: str) -> Dict[str, Any]:
+        """getMailboxStorage: what the mailbox stores, and how close its database is to the limit."""
+        return dict(self._client._json("GET", f"{_mb(mailbox)}/storage") or {})
 
 
 class AgentInboxesResource(_Resource):

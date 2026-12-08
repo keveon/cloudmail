@@ -24,6 +24,131 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.11.1 - 2026-12-08
+
+### Fixed
+
+- **Attachments sent through Cloudflare Email Service arrive intact.** Until
+  now a text attachment (such as a calendar invitation's .ics file) arrived as
+  base64 text, and a binary one (a PDF, an image) arrived empty. Gmail showed
+  invitations from cloudmail as "Unable to load event", and Google Calendar
+  did not record answers sent from cloudmail. The copy in Sent was always
+  right. Amazon SES and Resend were not affected.
+
+## 1.11.0 - 2026-12-08
+
+### Added
+
+- **Calendar and contacts in phone apps over Exchange ActiveSync.** The
+  Exchange account a phone already uses for mail now brings the mailbox's
+  calendars and address books too, so the iPhone, iPad and Android Calendar
+  and Contacts apps show them and can change them. They are the same events
+  and contacts as in the web app and in CalDAV and CardDAV apps. Time zones,
+  repeating events with their deleted and moved dates, reminders, attendees,
+  and contact names, numbers, addresses and birthdays sync both ways, and
+  what a phone has no field for is kept.
+- **Answering invitations from a phone.** Accept, Maybe and Decline in a
+  phone's mail or calendar app put the answer on the event. The phone mails the
+  reply to the organiser itself.
+
+### Changed
+
+- Mail apps that use ActiveSync see more folders after their next folder
+  sync: one for each calendar and address book. Nothing needs to be set up
+  again.
+
+## 1.10.0 - 2026-12-07
+
+### Added
+
+- **A calendar in the web app.** Calendar in the top bar shows month, week
+  and day views of a mailbox's calendars, with the events from calendar apps
+  and recurring events expanded. New event and a click on the grid open a
+  dialog with title, time, all day, place, attendees, description and repeat
+  (daily, weekdays, weekly, monthly, yearly).
+- **Invitations.** An event with attendees can be saved and sent: each
+  attendee gets a standard invitation that Gmail, Outlook and Apple Mail show
+  with their own Accept and Decline buttons. Their answers come back by email
+  and update the guest list. Deleting the event can tell them it is cancelled.
+- **Answering invitations.** An invitation in your inbox now has Accept,
+  Maybe and Decline. Your answer goes to the organiser through the normal send
+  checks, is filed in Sent, and the event goes into your calendar with that
+  answer.
+- **Contacts in the web app.** Contacts in the top bar lists, searches and
+  edits a mailbox's address book. "Add sender to contacts" is in a message's
+  menu, and "Add to contacts" is on the People page.
+- **Address suggestions from your contacts.** The To, Cc and Bcc fields and an
+  event's attendees suggest your contacts and the deployment's directory as
+  well as the people you have mailed.
+
+### Changed
+
+- **Section links in the top bar are icons below very wide screens.** With
+  Calendar and Contacts added there are seven, so their names show from 1536
+  pixels wide; narrower windows show the icons, with the name on hover. On a
+  phone, Calendar is in the tab bar (in More when the sending tools are on),
+  and Contacts is under More.
+
+## 1.9.0 - 2026-12-07
+
+### Added
+
+- **Calendars and contacts that sync to your apps.** Each mailbox now has
+  calendars and address books, served over CalDAV and CardDAV at `/dav/`.
+  Apple Calendar and Contacts (Mac, iPhone, iPad), Thunderbird, and Android
+  apps such as DAVx⁵ connect with the mailbox address and an app password,
+  the same one a mail app uses. Events and contacts keep everything the app
+  wrote, alarms and photos included. Recurring events, time zones,
+  invitations' attendees and incremental sync work.
+- **A directory of the deployment.** A read-only "Directory" address book
+  lists every mailbox and group address with its display name. Mail apps
+  over Exchange ActiveSync use it to complete recipients (ResolveRecipients)
+  and search it as the global address list.
+- **Calendar and contacts in the API, SDKs and CLI.** `/api/v1` routes for
+  calendars, events (recurring events expanded in a time window), address
+  books, contacts and the directory, with matching SDK methods and the
+  `cloudmail calendar` and `cloudmail contact` commands.
+
+## 1.8.0 - 2026-12-07
+
+### Added
+
+- **Original messages are kept.** Every message that arrives or is imported
+  now keeps its original bytes in R2. **Download original** on a message
+  gives you exactly what was received, and so do the API
+  (`GET /api/v1/mailboxes/:id/emails/:emailId/original`), the SDKs and
+  `cloudmail mail original`. Mail you sent, and mail received before this
+  release, has no stored original, and the button still builds a `.eml`
+  from the stored parts as before. Deleting a message for good deletes its
+  original too.
+- **Mailbox storage.** Settings → mailbox → Storage shows how much of the
+  mailbox's 10 GB database is used, with a warning from 80%, plus the R2
+  space taken by attachments and originals. The numbers are also at
+  `GET /api/v1/mailboxes/:id/storage` and `cloudmail mailbox storage`.
+
+## 1.7.0 - 2026-12-07
+
+### Changed
+
+- **Messages can be up to 25 MiB.** Cloudflare Email Service raised its
+  limit from 5 MiB to 25 MiB per message, attachments included, and
+  cloudmail now allows the same. Because attachments grow by about a third
+  when encoded, the files on one message can total about 18 MiB. The
+  composer, the API, the MCP tools, forwarding and mail apps over Exchange
+  ActiveSync all use the new limit. Domains that send through Amazon SES or
+  Resend keep their 40 MB limit.
+
+## 1.6.4 - 2026-12-07
+
+### Fixed
+
+- **The app and the docs name the mail apps that connect.** Settings → App
+  passwords, the README and the reference said Outlook and Thunderbird could
+  connect over Exchange ActiveSync. They can't. The iPhone, iPad and Android
+  mail apps connect, for mail only. Apple Mail on a Mac, the new Outlook and
+  Thunderbird can't connect, because there is no IMAP or SMTP server. Nothing
+  in the app's behaviour changed.
+
 ## 1.6.3 - 2026-12-04
 
 ### Fixed

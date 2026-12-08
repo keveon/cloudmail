@@ -18,6 +18,15 @@ import type {
 import type { GroupedPerson } from "../../shared/people";
 import type { Rule } from "../../shared/rules";
 import type { FollowupView } from "../../shared/followups";
+import type {
+	CalendarInfo,
+	ContactInputBody,
+	ContactView,
+	EventInputBody,
+	EventView,
+	OccurrenceView,
+	RecipientSuggestion,
+} from "../../shared/calendar-api";
 import type { InboxTab, TriagePresetKey } from "../../shared/ai-triage";
 import type { LabelPromptsView, ScreenerSender, ScreenResult } from "~/types";
 import type { MailboxSettingsPatch } from "../../shared/mailbox-settings";
@@ -1340,6 +1349,63 @@ const api = {
 	cancelFollowup: (mailboxId: string, emailId: string) =>
 		post<FollowupView>(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/followup/cancel`),
 
+	// Calendars, events, contacts and the directory. See workers/routes/calendar.ts.
+	listCalendars: (mailboxId: string) =>
+		get<{ calendars: CalendarInfo[] }>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/calendars`),
+	createCalendar: (mailboxId: string, body: { name: string; color?: string | null; timezone?: string }) =>
+		post<CalendarInfo>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/calendars`, body),
+	updateCalendar: (mailboxId: string, id: string, body: { name?: string; color?: string | null; timezone?: string }) =>
+		patch<CalendarInfo>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/calendars/${encodeURIComponent(id)}`, body),
+	deleteCalendar: (mailboxId: string, id: string) =>
+		del<void>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/calendars/${encodeURIComponent(id)}`),
+	listOccurrences: (mailboxId: string, from: string, to: string, opts?: { signal?: AbortSignal }) =>
+		get<{ occurrences: OccurrenceView[]; truncated?: boolean }>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events`, {
+			params: { from, to, limit: "2000" },
+			signal: opts?.signal,
+		}),
+	getEvent: (mailboxId: string, id: string) =>
+		get<EventView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events/${encodeURIComponent(id)}`),
+	createEvent: (mailboxId: string, body: EventInputBody) =>
+		post<EventView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events`, body),
+	updateEvent: (mailboxId: string, id: string, body: EventInputBody) =>
+		patch<EventView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events/${encodeURIComponent(id)}`, body),
+	deleteEvent: (mailboxId: string, id: string) =>
+		del<void>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events/${encodeURIComponent(id)}`),
+	getInvitationAnswer: (mailboxId: string, emailId: string) =>
+		get<{ status: string | null; event_id: string | null }>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/emails/${encodeURIComponent(emailId)}/rsvp`,
+		),
+	sendInvitations: (mailboxId: string, id: string, body: { cancel?: boolean; attendees?: string[] } = {}) =>
+		post<{ email_id?: string; status: string }>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/events/${encodeURIComponent(id)}/invite`,
+			body,
+		),
+	rsvp: (mailboxId: string, emailId: string, body: { status: "ACCEPTED" | "TENTATIVE" | "DECLINED"; comment?: string }) =>
+		post<{ status: string; email_id?: string; event_id?: string | null; answer?: string; stored?: boolean }>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/emails/${encodeURIComponent(emailId)}/rsvp`,
+			body,
+		),
+	listContacts: (mailboxId: string, query: { q?: string; limit?: number; offset?: number } = {}, opts?: { signal?: AbortSignal }) =>
+		get<{ contacts: ContactView[]; total: number }>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/contacts`, {
+			params: Object.fromEntries(
+				Object.entries({ q: query.q ?? "", limit: String(query.limit ?? 200), offset: String(query.offset ?? 0) }).filter(([, v]) => v !== ""),
+			),
+			signal: opts?.signal,
+		}),
+	getContact: (mailboxId: string, id: string) =>
+		get<ContactView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/contacts/${encodeURIComponent(id)}`),
+	createContact: (mailboxId: string, body: ContactInputBody) =>
+		post<ContactView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/contacts`, body),
+	updateContact: (mailboxId: string, id: string, body: ContactInputBody) =>
+		patch<ContactView>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/contacts/${encodeURIComponent(id)}`, body),
+	deleteContact: (mailboxId: string, id: string) =>
+		del<void>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/contacts/${encodeURIComponent(id)}`),
+	recipientSuggestions: (mailboxId: string, q: string, opts?: { signal?: AbortSignal }) =>
+		get<{ suggestions: RecipientSuggestion[] }>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/recipient-suggestions`,
+			{ params: { q, limit: "8" }, signal: opts?.signal },
+		),
+
 	// AI triage: label prompts, presets, inbox tabs and backfill
 	listLabelPrompts: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
 		get<LabelPromptsView>(`/api/v1/mailboxes/${mailboxId}/label-prompts`, { signal: opts?.signal }),
@@ -1598,6 +1664,10 @@ const api = {
 		post<AskInboxResponse>("/api/v1/ask", body, { signal: opts?.signal }),
 	getSemanticAvailability: (opts?: { signal?: AbortSignal }) =>
 		get<{ available: boolean; bound: boolean; enabled: boolean }>("/api/v1/ai/semantic", { signal: opts?.signal }),
+	getMailboxStorage: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
+		get<import("shared/mailbox-storage").MailboxStorage>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/storage`, {
+			signal: opts?.signal,
+		}),
 	getSemanticStatus: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
 		get<SemanticStatus>(`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/semantic`, { signal: opts?.signal }),
 	getAiSettings: (opts?: { signal?: AbortSignal }) => get<AiConfig>("/api/v1/ai/settings", { signal: opts?.signal }),

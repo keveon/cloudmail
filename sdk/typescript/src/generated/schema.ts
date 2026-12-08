@@ -1054,6 +1054,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mailboxes/{mailboxId}/emails/{id}/original": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download the message as it arrived (.eml)
+         * @description The original bytes of an inbound or imported message, as `message/rfc822`. 404 with `stored_original: false` for mail this app sent and mail received before originals were kept (1.8.0).
+         */
+        get: operations["getEmailOriginal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How much this mailbox stores, and how close it is to the database limit
+         * @description `database_bytes` counts toward the Durable Object limit (`database_limit_bytes`, 10 GB on Workers Paid). Attachments and originals are stored in R2 and don't count.
+         */
+        get: operations["getMailboxStorage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mailboxes/{mailboxId}/trash/empty": {
         parameters: {
             query?: never;
@@ -1596,6 +1636,232 @@ export interface paths {
         post: operations["snoozeEmail"];
         /** Wake a snoozed message */
         delete: operations["unsnoozeEmail"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/calendars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The mailbox's calendars */
+        get: operations["listCalendars"];
+        put?: never;
+        /** Make a calendar */
+        post: operations["createCalendar"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/calendars/{calendarId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a calendar and its events
+         * @description 409 `last` for the mailbox's only calendar.
+         */
+        delete: operations["deleteCalendar"];
+        options?: never;
+        head?: never;
+        /** Rename or recolour a calendar, or change its time zone */
+        patch: operations["updateCalendar"];
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Occurrences in a time window
+         * @description Every occurrence overlapping `from`–`to` (default: a week ago to a month ahead; at most 400 days), recurring events expanded. Repeat `calendar` to narrow to some calendars.
+         */
+        get: operations["listEvents"];
+        put?: never;
+        /**
+         * Make an event
+         * @description `start`/`end` are ISO 8601 date-times, or `YYYY-MM-DD` with `all_day` (end exclusive). `timezone` (IANA) is the zone the event keeps its wall-clock time in; default the calendar's. `rrule` is an RFC 5545 RRULE value such as `FREQ=WEEKLY;BYDAY=MO`. Adding attendees stores them; it does not send invitations.
+         */
+        post: operations["createEvent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/events/{eventId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One event, with its iCalendar text */
+        get: operations["getEvent"];
+        put?: never;
+        post?: never;
+        /** Delete an event (every occurrence) */
+        delete: operations["deleteEvent"];
+        options?: never;
+        head?: never;
+        /**
+         * Change an event
+         * @description Only the fields given change; properties a calendar app wrote (alarms, overrides) are kept. 409 `conflict` if it changed meanwhile.
+         */
+        patch: operations["updateEvent"];
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/address-books": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The mailbox's address books */
+        get: operations["listAddressBooks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/contacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List or search contacts
+         * @description `q` matches the name, organisation, an address or a phone number. Repeat `book` to narrow to some address books.
+         */
+        get: operations["listContacts"];
+        put?: never;
+        /** Make a contact */
+        post: operations["createContact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/contacts/{contactId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One contact, with its vCard */
+        get: operations["getContact"];
+        put?: never;
+        post?: never;
+        /** Delete a contact */
+        delete: operations["deleteContact"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a contact
+         * @description Only the fields given change; a list given replaces that list. Photos, postal addresses and labels a contacts app wrote are kept.
+         */
+        patch: operations["updateContact"];
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/emails/{id}/rsvp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The answer this mailbox gave the invitation in a message
+         * @description Read from the event in the calendar: `status` is ACCEPTED, TENTATIVE, DECLINED or DELEGATED, or null when the mailbox has not answered. 404 `no_invitation` when the message has no calendar part.
+         */
+        get: operations["getInvitationAnswer"];
+        put?: never;
+        /**
+         * Answer the invitation in a message
+         * @description Accept, Tentative or Decline: sends a METHOD:REPLY (RFC 5546) to the organiser through the normal send checks, files it in Sent, and puts the event in the calendar with this answer. 404 `no_invitation` when the message has no calendar part; 400 `not_attendee` when the mailbox is not on the guest list; 502 `send_failed` when the email provider refused the reply, and then the calendar is not changed. `status` is `pending_approval` when an approval rule holds the reply: nothing is sent or stored until a person approves. A signed-in person only: tokens and connected apps get 403 `person_required`.
+         */
+        post: operations["rsvpInvitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/events/{eventId}/invite": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send invitations, or a cancellation, for an event you organise
+         * @description Mails every attendee (or `attendees`) a METHOD:REQUEST with the event, or METHOD:CANCEL with `cancel: true`, at most 50 per message. With an API token the mailbox's agent-approval policy applies, as for any send. 409 `not_organizer` for an event someone else organises; 400 `no_attendees` when there is nobody to invite; 502 `send_failed` when the email provider refused a message. When a later batch fails, or the first is held for approval (409 `approval_batch`), the error carries `remaining`: the guests not reached yet, to send to with `attendees`. Answers that come back update each attendee's status.
+         */
+        post: operations["sendEventInvitations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/recipient-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Addresses for an address field: contacts, then the directory */
+        get: operations["suggestRecipients"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/directory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The deployment's mailboxes and group addresses
+         * @description Read-only. Every mailbox and group on a domain this deployment serves, with display names; `q` filters by name or address.
+         */
+        get: operations["searchDirectory"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4325,6 +4591,117 @@ export interface components {
                 folders_done?: number;
                 current_folder?: string | null;
             } | null;
+        };
+        /** @description A calendar. Also served over CalDAV at /dav/calendars/<mailbox>/<id>/. */
+        Calendar: {
+            id: string;
+            name: string;
+            description?: string;
+            color?: string | null;
+            /** @description IANA zone floating times and new events default to. */
+            timezone: string;
+            isDefault: boolean;
+            /** @description Change counter, the same one CalDAV sync tokens carry. */
+            syncToken: number;
+            count: number;
+        };
+        CalendarEvent: {
+            id: string;
+            calendar_id: string;
+            /** @description iCalendar UID. */
+            uid: string;
+            etag: string;
+            summary: string;
+            location?: string;
+            description?: string;
+            /** Format: date-time */
+            start: string | null;
+            /**
+             * Format: date-time
+             * @description End of the first occurrence.
+             */
+            end?: string | null;
+            all_day: boolean;
+            timezone?: string | null;
+            rrule?: string | null;
+            status?: string | null;
+            organizer?: {
+                email: string;
+                name?: string;
+            } | null;
+            attendees: {
+                email: string;
+                name?: string;
+                partstat: string;
+                role?: string;
+                rsvp?: boolean;
+            }[];
+            sequence?: number;
+            /** Format: date-time */
+            updated_at?: string | null;
+            /** @description The stored iCalendar object, the source of truth. */
+            ics?: string;
+        };
+        CalendarOccurrence: {
+            event_id: string;
+            calendar_id: string;
+            /** Format: date-time */
+            start: string;
+            /** Format: date-time */
+            end: string;
+            /** @description Dates only: start and end are UTC midnight of the dates. */
+            all_day: boolean;
+            summary: string;
+            location?: string;
+            status?: string | null;
+            recurring?: boolean;
+            /** Format: date-time */
+            recurrence_id?: string;
+            /** @description This occurrence was changed on its own. */
+            modified?: boolean;
+        };
+        /** @description An address book. Also served over CardDAV at /dav/addressbooks/<mailbox>/<id>/. */
+        AddressBook: {
+            id: string;
+            name: string;
+            description?: string;
+            isDefault: boolean;
+            syncToken: number;
+            count: number;
+        };
+        Contact: {
+            id: string;
+            book_id: string;
+            uid: string;
+            etag?: string;
+            /** @description Display name. */
+            fn: string;
+            given_name?: string;
+            family_name?: string;
+            org?: string;
+            title?: string;
+            emails: {
+                value: string;
+                types?: string[];
+                pref?: boolean;
+            }[];
+            phones: {
+                value: string;
+                types?: string[];
+                pref?: boolean;
+            }[];
+            note?: string;
+            /** Format: date-time */
+            updated_at?: string | null;
+            /** @description The stored vCard, the source of truth. Only on single-contact answers. */
+            vcard?: string;
+        };
+        DirectoryEntry: {
+            /** Format: email */
+            address: string;
+            name: string;
+            /** @enum {string} */
+            kind: "mailbox" | "group";
         };
         Followup: {
             /** @description The outbound message being watched. */
@@ -8180,6 +8557,67 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    getEmailOriginal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The original message */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "message/rfc822": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getMailboxStorage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        database_bytes: number;
+                        database_limit_bytes: number;
+                        messages: number;
+                        attachment_bytes: number;
+                        original_bytes: number;
+                        originals: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     emptyTrash: {
         parameters: {
             query?: never;
@@ -9518,6 +9956,726 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Email"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listCalendars: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        calendars: components["schemas"]["Calendar"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createCalendar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    description?: string;
+                    color?: string | null;
+                    timezone?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Calendar"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteCalendar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description calendarId */
+                calendarId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    updateCalendar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description calendarId */
+                calendarId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    description?: string;
+                    color?: string | null;
+                    timezone?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Calendar"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listEvents: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                /** @description Calendar id; repeat for several. */
+                calendar?: string;
+                /** @description Default 1000. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        occurrences: components["schemas"]["CalendarOccurrence"][];
+                        /** @description More occurrences fall in the window than `limit`; narrow it. */
+                        truncated: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createEvent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Default: the default calendar. */
+                    calendar_id?: string;
+                    summary: string;
+                    description?: string;
+                    location?: string;
+                    start: string;
+                    end?: string;
+                    all_day?: boolean;
+                    timezone?: string | null;
+                    rrule?: string | null;
+                    attendees?: {
+                        /** Format: email */
+                        email: string;
+                        name?: string;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getEvent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description eventId */
+                eventId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarEvent"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteEvent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description eventId */
+                eventId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateEvent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description eventId */
+                eventId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    summary?: string;
+                    description?: string;
+                    location?: string;
+                    start?: string;
+                    end?: string;
+                    all_day?: boolean;
+                    timezone?: string | null;
+                    rrule?: string | null;
+                    attendees?: {
+                        /** Format: email */
+                        email: string;
+                        name?: string;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listAddressBooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        address_books: components["schemas"]["AddressBook"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listContacts: {
+        parameters: {
+            query?: {
+                q?: string;
+                /** @description Address book id; repeat for several. */
+                book?: string;
+                /** @description Default 100. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        contacts: components["schemas"]["Contact"][];
+                        total: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createContact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Default: the default address book. */
+                    book_id?: string;
+                    fn: string;
+                    given_name?: string;
+                    family_name?: string;
+                    org?: string;
+                    title?: string;
+                    emails?: {
+                        value: string;
+                        types?: string[];
+                    }[];
+                    phones?: {
+                        value: string;
+                        types?: string[];
+                    }[];
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Contact"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getContact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description contactId */
+                contactId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Contact"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteContact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description contactId */
+                contactId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateContact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description contactId */
+                contactId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    fn?: string;
+                    given_name?: string;
+                    family_name?: string;
+                    org?: string;
+                    title?: string;
+                    emails?: {
+                        value: string;
+                        types?: string[];
+                    }[];
+                    phones?: {
+                        value: string;
+                        types?: string[];
+                    }[];
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Contact"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getInvitationAnswer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        status: string | null;
+                        event_id: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    rsvpInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    status: "ACCEPTED" | "TENTATIVE" | "DECLINED";
+                    comment?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Sent, or held for approval */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        status: string;
+                        email_id?: string;
+                        event_id?: string | null;
+                        answer?: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            502: components["responses"]["BadGateway"];
+        };
+    };
+    sendEventInvitations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description eventId */
+                eventId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    cancel?: boolean;
+                    attendees?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Sent, or held for approval */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        email_id?: string;
+                        /** @enum {string} */
+                        status: "invited" | "cancelled" | "pending_approval";
+                        approvalId?: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["BadGateway"];
+        };
+    };
+    suggestRecipients: {
+        parameters: {
+            query?: {
+                q?: string;
+                /** @description Default 8. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        suggestions: {
+                            /** Format: email */
+                            address: string;
+                            name: string;
+                            /** @enum {string} */
+                            source: "contact" | "directory";
+                        }[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    searchDirectory: {
+        parameters: {
+            query?: {
+                q?: string;
+                /** @description Default 50. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        entries: components["schemas"]["DirectoryEntry"][];
+                    };
                 };
             };
             401: components["responses"]["Unauthorized"];

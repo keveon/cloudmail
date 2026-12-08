@@ -20,6 +20,8 @@ import {
 	DelegatesResource,
 	DomainsResource,
 	FollowupsResource,
+	CalendarResource,
+	ContactsResource,
 	FoldersResource,
 	ImportsResource,
 	LabelsResource,
@@ -215,6 +217,11 @@ class MailResource extends Resource {
 		});
 	}
 
+	/** The message as it arrived (`message/rfc822`): an unread `Response`. 404 when no original is stored. */
+	original(mailbox: string, emailId: string) {
+		return this.download("getEmailOriginal", { params: { mailboxId: mailbox, id: emailId } });
+	}
+
 	/** One action on many messages (read, unread, star, move, label, trash, delete, ...). */
 	bulk(mailbox: string, input: RequestBody<"bulkEmailAction">) {
 		return this.call("bulkEmailAction", { params: { mailboxId: mailbox }, body: input });
@@ -301,6 +308,11 @@ class MailboxesResource extends Resource {
 	/** Every message as mbox: an unread, streamed `Response`. */
 	export(mailbox: string) {
 		return this.download("exportMailbox", { params: { mailboxId: mailbox } });
+	}
+
+	/** What the mailbox stores, and how close its database is to the limit. */
+	storage(mailbox: string) {
+		return this.call("getMailboxStorage", { params: { mailboxId: mailbox } });
 	}
 }
 
@@ -630,6 +642,8 @@ export class Cloudmail {
 	readonly signatures: SignaturesResource;
 	readonly snooze: SnoozeResource;
 	readonly followups: FollowupsResource;
+	readonly calendar: CalendarResource;
+	readonly contacts: ContactsResource;
 	readonly triage: TriageResource;
 	readonly screener: ScreenerResource;
 	readonly scheduledSends: ScheduledSendsResource;
@@ -678,6 +692,8 @@ export class Cloudmail {
 		this.signatures = new SignaturesResource(http);
 		this.snooze = new SnoozeResource(http);
 		this.followups = new FollowupsResource(http);
+		this.calendar = new CalendarResource(http);
+		this.contacts = new ContactsResource(http);
 		this.triage = new TriageResource(http);
 		this.screener = new ScreenerResource(http);
 		this.scheduledSends = new ScheduledSendsResource(http);

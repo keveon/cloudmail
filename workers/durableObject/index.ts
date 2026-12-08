@@ -18,7 +18,8 @@ import { cleanFtsSnippet } from "../../shared/plain-snippet";
 import { searchCountSql, searchListSql } from "./search";
 import type { Env } from "../types";
 import { applyMigrations, dropAllTables, mailboxMigrations } from "./migrations";
-import { attachmentKey } from "../lib/attachments";
+import { attachmentKey, rawMessageKey } from "../lib/attachments";
+import { isBlockedAttachment } from "../../shared/attachment-types";
 import {
 	beginIdempotent,
 	completeIdempotent,
@@ -46,6 +47,8 @@ import * as bulk from "./bulk";
 import * as trash from "./trash";
 import * as eas from "./eas";
 import * as easCommands from "./eas-commands";
+import * as easPim from "./eas-pim";
+import * as calendar from "./calendar";
 import type { EasCaps, EasCollectionRequest } from "./eas-sync";
 import * as dedupe from "./dedupe";
 import * as references from "./references";
@@ -218,6 +221,8 @@ interface EmailData {
 	spam_signals?: string | null;
 	/** JSON array of reader warnings (migration 31); see `shared/sender-warnings`. */
 	security_warnings?: string | null;
+	/** Bytes of the original already written to `rawMessageKey(id)` (migration 52). */
+	raw_size?: number | null;
 }
 
 interface AttachmentData {
@@ -1990,12 +1995,13 @@ export class MailboxDO extends DurableObject<Env> {
 	 * put a message into a folder; anything else is caught by the Worker's slow
 	 * backstop check. A no-op (one cheap call) when nobody is waiting.
 	 */
-	#easSignal(): void {
+	#easSignal(force = false): void {
 		try {
 			const sockets = this.ctx.getWebSockets("eas");
 			if (sockets.length === 0) return;
 			const version = this.#easVersion();
-			if (version === this.#easSignalled) return;
+			// Calendar and contact writes do not move the mail counter, so they force it.
+			if (version === this.#easSignalled && !force) return;
 			this.#easSignalled = version;
 			for (const ws of sockets) {
 				try {
@@ -2035,6 +2041,18 @@ export class MailboxDO extends DurableObject<Env> {
 		);
 		if (results.some((r) => r.applied > 0)) this.#armSemanticSoon();
 		return results;
+	}
+
+	/** Sync calendars and address books for a device (`./eas-pim.ts`). Each folder is its own transaction. */
+	async easSyncPim(deviceId: string, requests: easPim.PimSyncRequest[], caps: EasCaps, now: number) {
+		const results = requests.map((req) => easPim.syncPim(this.ctx, deviceId, req, caps, { now, mailbox: this.mailboxAddress() ?? "" }));
+		if (results.some((r) => r.applied > 0)) this.#calChanged();
+		return results;
+	}
+
+	/** The event a MeetingResponse answered, for its CalendarId. */
+	async easEventFolder(eventId: string) {
+		return easPim.eventFolder(this.ctx, eventId);
 	}
 
 	async easCheckChanges(deviceId: string, folderIds: string[], now: number) {
@@ -2116,6 +2134,143 @@ export class MailboxDO extends DurableObject<Env> {
 
 	async easForgetDevicesOf(appPasswordId: string) {
 		return eas.forgetDevicesOf(this.ctx, appPasswordId);
+	}
+
+	// ── Calendars and contacts (CalDAV, CardDAV, /api/v1). See ./calendar.ts. ──
+
+	async calListCalendars() {
+		return calendar.listCalendars(this.ctx, Date.now());
+	}
+
+	async calGetCalendar(id: string) {
+		return calendar.getCalendar(this.ctx, id, Date.now());
+	}
+
+	async calCreateCalendar(id: string, input: calendar.CalendarInput) {
+		return calendar.createCalendar(this.ctx, id, input, Date.now());
+	}
+
+	async calUpdateCalendar(id: string, input: calendar.CalendarInput) {
+		return calendar.updateCalendar(this.ctx, id, input, Date.now());
+	}
+
+	async calDeleteCalendar(id: string) {
+		return calendar.deleteCalendar(this.ctx, id, Date.now());
+	}
+
+	async calDefaultCalendarId() {
+		return calendar.defaultCalendarId(this.ctx, Date.now());
+	}
+
+	async calListBooks() {
+		return calendar.listAddressBooks(this.ctx, Date.now());
+	}
+
+	async calGetBook(id: string) {
+		return calendar.getAddressBook(this.ctx, id, Date.now());
+	}
+
+	async calCreateBook(id: string, input: { name?: string; description?: string }) {
+		return calendar.createAddressBook(this.ctx, id, input, Date.now());
+	}
+
+	async calUpdateBook(id: string, input: { name?: string; description?: string }) {
+		return calendar.updateAddressBook(this.ctx, id, input, Date.now());
+	}
+
+	async calDeleteBook(id: string) {
+		return calendar.deleteAddressBook(this.ctx, id, Date.now());
+	}
+
+	async calDefaultBookId() {
+		return calendar.defaultBookId(this.ctx, Date.now());
+	}
+
+	async calListItems(kind: "event" | "contact", collectionId: string) {
+		return calendar.listItems(this.ctx, kind, collectionId);
+	}
+
+	async calGetItems(kind: "event" | "contact", collectionId: string, names: string[]) {
+		return calendar.getItems(this.ctx, kind, collectionId, names);
+	}
+
+	async calPutEvent(calendarId: string, name: string, ics: string, pre: calendar.Preconditions) {
+		const result = calendar.putEvent(this.ctx, calendarId, name, ics, pre, Date.now(), crypto.randomUUID());
+		this.#calChanged();
+		return result;
+	}
+
+	async calPutContact(bookId: string, name: string, vcard: string, pre: calendar.Preconditions) {
+		const result = calendar.putContact(this.ctx, bookId, name, vcard, pre, Date.now(), crypto.randomUUID());
+		this.#calChanged();
+		return result;
+	}
+
+	async calDeleteItem(kind: "event" | "contact", collectionId: string, name: string, pre: calendar.Preconditions) {
+		const result = calendar.deleteItem(this.ctx, kind, collectionId, name, pre, Date.now());
+		this.#calChanged();
+		return result;
+	}
+
+	async calMoveItem(kind: "event" | "contact", fromId: string, name: string, toId: string, toName: string, overwrite: boolean) {
+		const result = calendar.moveItemSafe(this.ctx, kind, fromId, name, toId, toName, overwrite, Date.now(), crypto.randomUUID());
+		this.#calChanged();
+		return result;
+	}
+
+	async calChanges(kind: "event" | "contact", collectionId: string, since: number, limit: number, initial: boolean | number = false) {
+		return calendar.changesSince(this.ctx, kind, collectionId, since, limit, Date.now(), initial);
+	}
+
+	async calQueryEvents(calendarId: string, from: number | null, to: number | null, uid: string | null) {
+		return calendar.queryEvents(this.ctx, calendarId, from, to, uid);
+	}
+
+	async calPatchDeadProps(kind: "calendar" | "book", id: string, changes: { name: string; value: unknown }[]) {
+		return calendar.patchDeadProps(this.ctx, kind, id, changes, Date.now());
+	}
+
+	async calEventsBetween(from: number, to: number, calendarIds: string[], limit: number) {
+		return calendar.eventsBetween(this.ctx, from, to, calendarIds, limit, Date.now());
+	}
+
+	async calEventById(id: string) {
+		return calendar.eventById(this.ctx, id);
+	}
+
+	async calEventsByUid(uid: string) {
+		return calendar.eventsByUid(this.ctx, uid);
+	}
+
+	async calContactById(id: string) {
+		return calendar.contactById(this.ctx, id);
+	}
+
+	async calSearchContacts(query: string, bookIds: string[], limit: number, offset: number) {
+		return calendar.searchContacts(this.ctx, query, bookIds, limit, offset, Date.now());
+	}
+
+	async calContactsWithEmail(email: string) {
+		return calendar.contactsWithEmail(this.ctx, email);
+	}
+
+	/**
+	 * Tidy calendar tombstones at most once a day per instance. Called from the
+	 * write paths rather than the alarm, which already does a lot and must not
+	 * fail on this.
+	 */
+	#calPurgedAt = 0;
+	#calChanged(): void {
+		// Phones waiting on a calendar or address book learn of it now.
+		this.#easSignal(true);
+		const now = Date.now();
+		if (now - this.#calPurgedAt < 24 * 60 * 60 * 1000) return;
+		this.#calPurgedAt = now;
+		try {
+			calendar.purgeTombstones(this.ctx, now);
+		} catch (e) {
+			console.error("Calendar tombstone purge failed:", (e as Error).message);
+		}
 	}
 
 	async getEmailsByLabel(
@@ -3067,6 +3222,54 @@ export class MailboxDO extends DurableObject<Env> {
 		await summaries.armAlarmAt(this.ctx, Date.now() + triage.TRIAGE_DELAY_MS);
 	}
 
+	// ── Storage ────────────────────────────────────────────────────
+
+	/**
+	 * What this mailbox stores, and how close its database is to the Durable
+	 * Object limit. Only `database_bytes` counts toward that limit (10 GB per
+	 * object on Workers Paid): attachments and stored originals live in R2,
+	 * which has none. Their sizes are summed from the rows, not listed from R2.
+	 */
+	async storageUsage() {
+		const sql = this.ctx.storage.sql;
+		const one = (q: string) => Number((sql.exec(q).toArray()[0] as { n?: number } | undefined)?.n ?? 0);
+		return {
+			database_bytes: sql.databaseSize,
+			messages: one(`SELECT COUNT(*) AS n FROM emails`),
+			attachment_bytes: one(`SELECT COALESCE(SUM(size), 0) AS n FROM attachments WHERE COALESCE(blocked, 0) = 0`),
+			original_bytes: one(`SELECT COALESCE(SUM(raw_size), 0) AS n FROM emails`),
+			originals: one(`SELECT COUNT(*) AS n FROM emails WHERE raw_size IS NOT NULL`),
+		};
+	}
+
+	/**
+	 * Whether any of the message's parts was refused at delivery. Checked on
+	 * the filename too, as the attachment route does, for rows written before
+	 * the `blocked` column existed.
+	 */
+	async hasBlockedAttachment(id: string): Promise<boolean> {
+		const rows = this.ctx.storage.sql
+			.exec(`SELECT filename, blocked FROM attachments WHERE email_id = ?`, id)
+			.toArray() as { filename: string; blocked: number | null }[];
+		return rows.some((r) => Number(r.blocked) === 1 || isBlockedAttachment(r.filename));
+	}
+
+	/** The stored original's size and the message's subject, or null when the message does not exist. */
+	async originalInfo(id: string): Promise<{ size: number | null; subject: string | null } | null> {
+		const row = this.ctx.storage.sql
+			.exec(`SELECT raw_size, subject FROM emails WHERE id = ?`, id)
+			.toArray()[0] as { raw_size: number | null; subject: string | null } | undefined;
+		return row ? { size: row.raw_size, subject: row.subject } : null;
+	}
+
+	/** Bytes of the stored original, or null when the message has none (or does not exist). */
+	async rawSize(id: string): Promise<number | null> {
+		const row = this.ctx.storage.sql
+			.exec(`SELECT raw_size FROM emails WHERE id = ?`, id)
+			.toArray()[0] as { raw_size: number | null } | undefined;
+		return row?.raw_size ?? null;
+	}
+
 	// ── Cross-namespace transfer ───────────────────────────────────
 	//
 	// Used by the one-off /api/v1/_migrate/* routes. `exportAll` and `stats` are
@@ -3109,7 +3312,7 @@ export class MailboxDO extends DurableObject<Env> {
 		 * Most body bytes one page may carry.
 		 *
 		 * A row count alone does not bound memory: a body may approach
-		 * `MAX_MESSAGE_BYTES` (5 MiB), so 50 rows could be 250 MiB, and the Worker
+		 * `MAX_MESSAGE_BYTES` (25 MiB), so 50 rows could be over 1 GiB, and the Worker
 		 * then builds an encoded copy of each — defeating the streaming this method
 		 * exists to serve.
 		 */
@@ -3373,6 +3576,19 @@ export class MailboxDO extends DurableObject<Env> {
 		const attachmentKeys = rows.map((row) =>
 			attachmentKey(row.email_id, row.id, row.filename),
 		);
+		// Stored originals (migration 52) live under keys derived from the row id.
+		// Guarded: purge also runs on objects whose schema predates the column.
+		const hasRaw = (
+			this.ctx.storage.sql
+				.exec(`SELECT 1 FROM pragma_table_info('emails') WHERE name = 'raw_size'`)
+				.toArray() as unknown[]
+		).length > 0;
+		if (hasRaw) {
+			const raws = this.ctx.storage.sql
+				.exec(`SELECT id FROM emails WHERE raw_size IS NOT NULL`)
+				.toArray() as { id: string }[];
+			for (const row of raws) attachmentKeys.push(rawMessageKey(row.id));
+		}
 
 		// Derived from sqlite_master rather than listed here: a hand-maintained
 		// list had already fallen six tables behind the schema, and the one it
@@ -3459,6 +3675,7 @@ export class MailboxDO extends DurableObject<Env> {
 					spam_score: email.spam_score ?? null,
 					spam_signals: email.spam_signals ?? null,
 					security_warnings: email.security_warnings ?? null,
+					raw_size: email.raw_size ?? null,
 					// Never for mail this app sent: its headers carry no verdict.
 					sender_auth: isSent ? 0 : derived.senderAuthFlag(email.raw_headers, email.sender),
 					snippet: derivedColumns.snippet,
