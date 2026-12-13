@@ -355,6 +355,10 @@ export class AuthDO extends DurableObject<Env> implements AuthStoreApi, Suppress
 		return this.licence.finishTrialCheck(Math.floor(Date.now() / 1000), attempt);
 	}
 
+	async claimDeploymentPing(minIntervalSeconds: number): Promise<boolean> {
+		return this.licence.claimPing(Math.floor(Date.now() / 1000), minIntervalSeconds);
+	}
+
 	// Deployment origin. See workers/lib/deployment-origin.ts.
 
 	async getDeploymentOrigin(): Promise<{ origin: string; rank: number } | null> {

@@ -28,7 +28,9 @@ import {
 	licenceCheckOff,
 	licenceState,
 	licenceView,
+	maybePingDeployment,
 	maybeRefreshLicence,
+	PING_INTERVAL_SECONDS,
 	refreshLicence,
 	setLicenceEnforcementForTests,
 	type LicenceDeps,
@@ -160,6 +162,7 @@ function makeRpc(s: LicenceStore): LicenceRpc {
 			return s.recordTrialCheck(clock, attempt);
 		},
 		finishTrialCheck: async (attempt) => s.finishTrialCheck(clock, attempt),
+		claimDeploymentPing: async (min) => s.claimPing(clock, min),
 	};
 }
 
@@ -871,8 +874,9 @@ describe("free trial", () => {
 		expect((await call("/api/v1/mailboxes")).status).toBe(200);
 	});
 
-	it("0033_licence_trial_checks is the newest auth migration, and the trial row is separate from the licence row", async () => {
-		expect(AUTH_MIGRATION_NAMES.slice(-2)).toEqual(["0032_licence_trial", "0033_licence_trial_checks"]);
+	it("0033_licence_trial_checks follows 0032_licence_trial, and the trial row is separate from the licence row", async () => {
+		const i = AUTH_MIGRATION_NAMES.indexOf("0033_licence_trial_checks");
+		expect(AUTH_MIGRATION_NAMES[i - 1]).toBe("0032_licence_trial");
 		await ensureTrial(env, trialDeps({ fetch: trialServer().fetch }));
 		await storeValid();
 		await rpc.clearLicenceToken();
@@ -1509,6 +1513,113 @@ describe("refresh", () => {
 		const app = readFileSync(join(ROOT, "workers/app.ts"), "utf8");
 		const scheduled = app.slice(app.indexOf("async scheduled("), app.indexOf("async email("));
 		expect(scheduled).toContain("maybeRefreshLicence(env)");
+	});
+});
+
+// ── the daily deployment ping ──────────────────────────────────────
+
+describe("deployment ping", () => {
+	/** A licence server that answers the ping with `status` (204 by default). */
+	function pingServer(status = 204) {
+		const calls: { url: string; body: any }[] = [];
+		const f = (async (url: string, init: RequestInit) => {
+			calls.push({ url, body: JSON.parse(String(init.body)) });
+			return new Response(status === 204 ? null : JSON.stringify({ error: "x" }), { status });
+		}) as unknown as typeof fetch;
+		return { fetch: f, calls };
+	}
+
+	it("0034_deployment_ping is the newest auth migration", () => {
+		expect(AUTH_MIGRATION_NAMES.slice(-2)).toEqual(["0033_licence_trial_checks", "0034_deployment_ping"]);
+	});
+
+	it("a fresh deployment nobody has opened sends its id, no host, the version and status none", async () => {
+		// No APP_URL and no recorded origin: the address is not known yet.
+		const fresh = { AUTH_STORE: {} } as unknown as Env;
+		const server = pingServer();
+		expect(await maybePingDeployment(fresh, deps({ fetch: server.fetch }))).toBe("sent");
+		const rec = await rpc.getLicence();
+		expect(server.calls).toEqual([
+			{
+				url: "https://licence.trycloudmail.com/v1/deployment/ping",
+				body: { deployment_id: rec.deploymentId, host: null, app_version: APP_VERSION, state: "none" },
+			},
+		]);
+	});
+
+	it("names the deployment's own host from its origin, and its licence status", async () => {
+		await storeValid();
+		const e = { ...env, APP_URL: "https://Mail.Customer.Example/" } as unknown as Env;
+		const server = pingServer();
+		expect(await maybePingDeployment(e, deps({ fetch: server.fetch }))).toBe("sent");
+		expect(server.calls[0].body).toMatchObject({ host: HOST, state: "active" });
+	});
+
+	it("never sends a caller's host", async () => {
+		const fresh = { AUTH_STORE: {} } as unknown as Env;
+		const server = pingServer();
+		await maybePingDeployment(fresh, deps({ fetch: server.fetch, host: "forged.example" }));
+		expect(server.calls[0].body.host).toBeNull();
+	});
+
+	it("sends at most once per interval, across ticks and isolates", async () => {
+		const server = pingServer();
+		const first = await Promise.all([maybePingDeployment(env, deps({ fetch: server.fetch })), maybePingDeployment(env, deps({ fetch: server.fetch }))]);
+		expect(first.sort()).toEqual(["sent", "skipped"]);
+		clock += 5 * 60;
+		expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("skipped");
+		clock += PING_INTERVAL_SECONDS - 5 * 60 - 1;
+		expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("skipped");
+		expect(server.calls).toHaveLength(1);
+		clock += 1;
+		expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("sent");
+		expect(server.calls).toHaveLength(2);
+	});
+
+	it("never throws, and a failure waits for the next day and changes nothing", async () => {
+		const before = await licenceState(env, deps());
+		const down = (async () => {
+			throw new TypeError("network down");
+		}) as unknown as typeof fetch;
+		expect(await maybePingDeployment(env, deps({ fetch: down }))).toBe("failed");
+		for (const status of [500, 404, 429, 503, 400]) {
+			clock += PING_INTERVAL_SECONDS;
+			const server = pingServer(status);
+			expect(await maybePingDeployment(env, deps({ fetch: server.fetch })), String(status)).toBe("failed");
+			expect(server.calls).toHaveLength(1);
+			// Not again within the day.
+			clock += 60 * 60;
+			expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("skipped");
+			clock -= 60 * 60;
+		}
+		// A storage failure is no different.
+		const broken = { ...rpc, claimDeploymentPing: async () => { throw new Error("DO reset"); } } as LicenceRpc;
+		expect(await maybePingDeployment(env, deps({ rpc: broken, fetch: pingServer().fetch }))).toBe("failed");
+		invalidateLicenceCache(env);
+		const after = await licenceState(env, deps());
+		expect(after).toMatchObject({ status: before.status, locked: before.locked });
+		const rec = await rpc.getLicence();
+		expect(rec).toMatchObject({ failureCount: 0, serverStatus: null, token: null });
+	});
+
+	it("never runs in a development build (status off), without an AuthDO, or on an older stub", async () => {
+		const server = pingServer();
+		setLicenceEnforcementForTests(false);
+		expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("skipped");
+		setLicenceEnforcementForTests(true);
+		expect(await maybePingDeployment(env, deps({ rpc: null, fetch: server.fetch }))).toBe("skipped");
+		const { claimDeploymentPing: _, ...older } = rpc;
+		expect(await maybePingDeployment(env, deps({ rpc: older as LicenceRpc, fetch: server.fetch }))).toBe("skipped");
+		expect(server.calls).toHaveLength(0);
+		// The development build took no claim: a real build pings at once.
+		expect(await maybePingDeployment(env, deps({ fetch: server.fetch }))).toBe("sent");
+	});
+
+	it("the cron tick calls it, off the request path", () => {
+		const app = readFileSync(join(ROOT, "workers/app.ts"), "utf8");
+		const scheduled = app.slice(app.indexOf("async scheduled("), app.indexOf("async email("));
+		expect(scheduled).toContain("ctx.waitUntil(maybePingDeployment(env)");
+		expect(app.split("maybePingDeployment(").length - 1).toBe(1);
 	});
 });
 

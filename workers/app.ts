@@ -40,7 +40,7 @@ import { tokenCreateIdempotency } from "./lib/idempotency";
 import { withSecurityHeaders } from "./lib/security-headers";
 import { recordDeploymentOrigin } from "./lib/deployment-origin";
 import { licenceGate } from "./lib/licence-gate";
-import { maybeRefreshLicence } from "./lib/licence";
+import { maybePingDeployment, maybeRefreshLicence } from "./lib/licence";
 import { handleImageProxy } from "./lib/image-proxy";
 import { rateLimitGuard } from "./lib/rate-limit";
 import { resolvePrincipal } from "./lib/mailbox";
@@ -608,6 +608,11 @@ export default {
 		// claim keeps ticks and isolates from calling the server together. See
 		// ./lib/licence.ts.
 		ctx.waitUntil(maybeRefreshLicence(env).catch((e) => console.error("Licence refresh failed:", (e as Error).message)));
+
+		// Daily deployment ping: id, host, app version and licence status, so
+		// the vendor can count deployments nobody has opened yet. At most once
+		// a day (AuthDO claim); its answer changes nothing. See ./lib/licence.ts.
+		ctx.waitUntil(maybePingDeployment(env).catch((e) => console.error("Deployment ping failed:", (e as Error).message)));
 
 		// Webhook retries run on the webhook object's own alarm; this only
 		// catches one that was lost. See WebhookDO.kick.

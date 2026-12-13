@@ -10,20 +10,22 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { SecurityWarningIcon } from "~/components/mail/SecurityWarnings";
 import {
 	AlertTriangle,
-	Archive,
 	ArchiveRestore,
 	CheckCheck,
-	ChevronLeft,
-	ChevronRight,
 	CloudOff,
-	CornerUpLeft,
-	Mail,
-	MailOpen,
 	Paperclip,
 	RefreshCw,
 	Star,
-	Trash2,
 } from "lucide-react";
+import {
+	Archive,
+	Bin as Trash2,
+	ChevronLeft,
+	ChevronRight,
+	Mail,
+	OpenMail as MailOpen,
+	Reply as CornerUpLeft,
+} from "~/components/icons/zero";
 import { formatListDate } from "shared/dates";
 import { canMoveMessageInto, Folders, isOutboundFrom } from "shared/folders";
 import { splitSnippetHighlights } from "shared/fts";
@@ -66,6 +68,7 @@ import {
 	useMoveEmail,
 	useRestoreEmail,
 	useUpdateEmail,
+	usePrefetchConversation,
 } from "~/queries/emails";
 import { useFolders } from "~/queries/folders";
 import { useMailbox } from "~/queries/mailboxes";
@@ -115,7 +118,7 @@ const DENSITY: Record<
 	}
 > = {
 	comfortable: {
-		row: "gap-3 pl-5 pr-3.5 py-3.5",
+		row: "gap-3 pl-4 pr-2 py-3.5",
 		heading: "leading-6",
 		subject: "mt-1 leading-6",
 		action: "h-7 w-7",
@@ -123,7 +126,7 @@ const DENSITY: Record<
 		star: "mt-1",
 	},
 	cozy: {
-		row: "gap-3 pl-5 pr-3 py-2.5",
+		row: "gap-3 pl-4 pr-1.5 py-2.5",
 		heading: "leading-5",
 		subject: "mt-0.5 leading-5",
 		action: "h-6 w-6",
@@ -131,7 +134,7 @@ const DENSITY: Record<
 		star: "mt-0.5",
 	},
 	compact: {
-		row: "gap-2 pl-4 pr-2.5 py-1.5",
+		row: "gap-2 pl-3 pr-1 py-1.5",
 		heading: "leading-4",
 		subject: "mt-0 leading-4",
 		action: "h-5 w-5",
@@ -377,6 +380,26 @@ export default function MailList({
 
 	const updateEmail = useUpdateEmail();
 	const markThreadRead = useMarkThreadRead();
+	/**
+	 * Zero's hover prefetch: rest on a row for a beat and its conversation
+	 * loads, so opening it shows the message at once instead of a spinner.
+	 * The delay keeps a pointer sweeping down the list from fetching every
+	 * row it crosses; a touch press starts at once, since the tap follows.
+	 */
+	const prefetchConversation = usePrefetchConversation();
+	const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const cancelPrefetch = () => {
+		if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
+		prefetchTimer.current = null;
+	};
+	const schedulePrefetch = (email: Email, delay: number) => {
+		cancelPrefetch();
+		prefetchTimer.current = setTimeout(() => {
+			prefetchTimer.current = null;
+			prefetchConversation(mailboxId, email, folderId);
+		}, delay);
+	};
+	useEffect(() => cancelPrefetch, []);
 	const deleteEmail = useDeleteEmail();
 	const restoreEmail = useRestoreEmail();
 	const moveEmail = useMoveEmail();
@@ -441,6 +464,7 @@ export default function MailList({
 				id: e.id,
 				read: !hasUnread(e),
 				starred: !!e.starred,
+				...(e.thread_id && (e.thread_count ?? 1) > 1 ? { threadId: e.thread_id } : {}),
 			})),
 		);
 	}, [emails, setNavigableRows]);
@@ -1145,7 +1169,9 @@ export default function MailList({
 							e.preventDefault();
 							focusRowAt(to);
 						}}
-						className="divide-y divide-border/70"
+						// No lines between rows, after Zero: inset rounded rows, set apart by
+						// their own hover and selection fills.
+						className="space-y-px px-1.5 py-1"
 					>
 						{emails.map((email) => {
 							const isOpen = selectedEmailId === email.id;
@@ -1199,6 +1225,13 @@ export default function MailList({
 									// A click anywhere on the row opens it, and so does the
 									// row's button (Enter or Space), whose click arrives here.
 									// Shift-click extends from the anchor; a plain click opens.
+									onPointerEnter={(e) => {
+										if (e.pointerType === "mouse") schedulePrefetch(email, 150);
+									}}
+									onPointerLeave={cancelPrefetch}
+									onPointerDown={(e) => {
+										if (e.pointerType !== "mouse") schedulePrefetch(email, 0);
+									}}
 									onClick={(e) => {
 										if (e.shiftKey) {
 											e.preventDefault();
@@ -1210,7 +1243,7 @@ export default function MailList({
 									}}
 									// The swipe layer clips to the row; `pan-y` leaves vertical
 									// scrolling to the browser and hands sideways drags to it.
-									className="relative touch-pan-y overflow-hidden"
+									className="relative touch-pan-y overflow-hidden rounded-lg"
 								>
 								<SwipeRow
 									onArchive={
@@ -1234,16 +1267,14 @@ export default function MailList({
 										  (violet 55% light / 72% dark), which clears the 3:1 that
 										  WCAG 2.2 SC 1.4.11 asks of a non-text indicator.
 										*/
+										// Read and unread rows share the card: weight and the dot say
+										// which is which, as in Zero. Hover is a plain fill now that
+										// rows are separate rounded tiles.
 										isOpen
 											? "bg-accent-subtle"
 											: isChecked
 												? "bg-accent-subtle/60"
-												: unread
-													? "bg-card hover:bg-bg-muted"
-													: "bg-bg-subtle hover:bg-bg-muted",
-										// Gmail's hover lift: a shadow under the row, so hover reads
-										// on read rows whose fill is already tinted.
-										"hover:z-[1] hover:shadow-[inset_1px_0_0_var(--color-border),inset_-1px_0_0_var(--color-border),0_1px_3px_rgb(0_0_0/0.12)]",
+												: "bg-card hover:bg-bg-muted",
 										// The keyboard cursor keeps a full-strength ring: on `ring`, it is the
 										// indicator that has to clear 3:1 (SC 1.4.11) on any row fill.
 										isCursor && "ring-2 ring-inset ring-ring",
@@ -1435,7 +1466,7 @@ export default function MailList({
 									{unread && (
 										<span
 											className={cn(
-												"absolute left-1.5 h-1.5 w-1.5 rounded-full bg-unread",
+												"absolute left-1 h-1.5 w-1.5 rounded-full bg-unread",
 												display.density === "compact" ? "top-1/2 -translate-y-1/2" : display.density === "cozy" ? "top-[17px]" : "top-[23px]",
 											)}
 											aria-hidden
@@ -1520,17 +1551,22 @@ export default function MailList({
 											<span
 												title={email.participants || email.sender}
 												className={cn(
+													// Zero's weights: the sender carries the row, bold
+													// when unread and medium when read, both in ink.
 													"truncate text-sm",
 													unread
 														? "font-semibold text-text-primary"
-														: "text-text-secondary",
+														: "font-medium text-text-primary",
 												)}
 											>
 												{formatParticipants(email)}
 											</span>
 											{(email.thread_count ?? 1) > 1 && (
-												<span className="shrink-0 rounded-full bg-bg-muted px-1.5 text-[10px] font-semibold leading-4 text-text-secondary">
-													{email.thread_count}
+												// Zero's "[4]": the thread's size in quiet brackets.
+												<span className="shrink-0 text-xs tabular-nums text-text-tertiary">
+													<span aria-hidden>[{email.thread_count}]</span>
+													{/* A space first, so a screen reader never runs the count into the text before it. */}
+													<span className="sr-only">{` (${email.thread_count} messages)`}</span>
 												</span>
 											)}
 											{email.priority === "high" && (
@@ -1598,7 +1634,9 @@ export default function MailList({
 											<span
 												className={cn(
 													"ml-auto inline-flex shrink-0 items-center gap-1.5 text-xs tabular-nums",
-													unread ? "font-semibold text-text-primary" : "text-text-tertiary",
+													// Zero keeps the date quiet on every row; unread is the name,
+													// the subject and the dot.
+													unread ? "text-text-secondary" : "text-text-tertiary",
 													// The hover actions sit over the date; hiding it keeps
 													// the two from showing through each other. Faded, not
 													// `invisible`: the date is part of the button's name,
@@ -1630,9 +1668,9 @@ export default function MailList({
 											<span
 												className={cn(
 													"min-w-0 max-w-full shrink truncate",
-													unread
-														? "font-semibold text-text-primary"
-														: "text-text-primary",
+													// The subject stays regular weight; only its colour
+													// says unread, so one bold line leads each row.
+													unread ? "text-text-primary" : "text-text-secondary",
 												)}
 											>
 												{email.subject?.trim() || "(no subject)"}

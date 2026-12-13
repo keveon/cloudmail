@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Cloudflare, Inc. Licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
 // This file has been modified. This file as a whole is licensed under the Fair Core License (LICENSE).
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import api from "~/services/api";
 import type { DeliveryEvent, Email, EmailPriority } from "~/types";
 import { awaitingTerminalEvent } from "~/lib/delivery-timeline";
@@ -156,6 +156,133 @@ export function useDeliveryEvents(
 }
 
 /**
+ * Warm a conversation's caches before it is opened, as Zero does on hover.
+ *
+ * Fills the two queries the reader asks for first: the message detail
+ * (`useEmail`) and, for a thread, the whole conversation (`useThreadReplies`,
+ * same key and same per-message detail fan-out). Both GETs are read-only on
+ * the Worker, so warming them marks nothing read. `prefetchQuery` skips a key
+ * that is still fresh, so moving the pointer back and forth costs nothing.
+ */
+export function usePrefetchConversation() {
+	const qc = useQueryClient();
+	return (
+		mailboxId: string,
+		email: PrefetchTarget,
+		folder?: string,
+	) => prefetchConversation(qc, mailboxId, email, folder);
+}
+
+type PrefetchTarget = { id: string; thread_id?: string | null; thread_count?: number | null };
+
+/**
+ * A count of everything that can make a prefetched answer out of date: each
+ * mutation that starts or settles, and each invalidation of a mail query (the
+ * live-update poll and Refresh invalidate without any mutation). A prefetch
+ * reads it before and after its GET; a change means mail may have moved on.
+ */
+const changeCounters = new WeakMap<QueryClient, { n: number }>();
+function changeTick(qc: QueryClient): number {
+	let counter = changeCounters.get(qc);
+	if (!counter) {
+		const c = { n: 0 };
+		counter = c;
+		changeCounters.set(qc, c);
+		qc.getMutationCache().subscribe((event) => {
+			if (event.type === "added") c.n += 1;
+			else if (
+				event.type === "updated" &&
+				(event.action.type === "success" || event.action.type === "error")
+			)
+				c.n += 1;
+		});
+		qc.getQueryCache().subscribe((event) => {
+			if (
+				event.type === "updated" &&
+				event.action.type === "invalidate" &&
+				event.query.queryKey[0] === "emails"
+			)
+				c.n += 1;
+		});
+	}
+	return counter.n;
+}
+
+/**
+ * Runs `fetch` and reports whether it raced a change: a mutation running when
+ * it began, or one that started or settled, or a mail query invalidated,
+ * before it returned. Such an answer may predate the change.
+ */
+async function guardedFetch<T>(qc: QueryClient, fetch: () => Promise<T>) {
+	const before = changeTick(qc);
+	const busy = qc.isMutating() > 0;
+	const data = await fetch();
+	const raced = busy || qc.isMutating() > 0 || changeTick(qc) !== before;
+	return { data, raced };
+}
+
+/** The body of `usePrefetchConversation`, apart from React so a test can call it. */
+export function prefetchConversation(
+	qc: QueryClient,
+	mailboxId: string,
+	email: PrefetchTarget,
+	folder?: string,
+): void {
+	// A prefetch that raced a mutation still caches its answer (prefetchQuery
+	// always does), so the key is marked stale straight after: the reader then
+	// refetches instead of trusting it.
+	const detailKey = queryKeys.emails.detail(mailboxId, email.id);
+	let detailRaced = false;
+	void qc
+		.prefetchQuery({
+			queryKey: detailKey,
+			queryFn: async ({ signal }) => {
+				const { data, raced } = await guardedFetch(
+					qc,
+					() => api.getEmail(mailboxId, email.id, { signal }) as Promise<Email>,
+				);
+				detailRaced = raced;
+				return data;
+			},
+			staleTime: 30_000,
+		})
+		.then(() => {
+			if (detailRaced) void qc.invalidateQueries({ queryKey: detailKey, exact: true });
+		});
+
+	const threadId = email.thread_id;
+	if (!threadId || (email.thread_count ?? 1) < 2) return;
+	const threadKey = queryKeys.emails.thread(mailboxId, threadId, folder);
+	let threadRaced = false;
+	void qc
+		.prefetchQuery({
+			queryKey: threadKey,
+			queryFn: async ({ signal }) => {
+				const { data: emails, raced } = await guardedFetch(
+					qc,
+					async () =>
+						(await api.getThread(mailboxId, threadId, {
+							signal,
+							...(folder ? { folder } : {}),
+						})) as Email[],
+				);
+				threadRaced = raced;
+				// Cancelled, or a mutation overlapped the GET: leave each message's
+				// detail to the mutation and its refetch.
+				if (signal.aborted || raced) return emails;
+				for (const e of emails) {
+					qc.setQueryData(queryKeys.emails.detail(mailboxId, e.id), e);
+				}
+				return emails;
+			},
+			staleTime: 30_000,
+		})
+		.then(() => {
+			if (threadRaced) void qc.invalidateQueries({ queryKey: threadKey, exact: true });
+		});
+}
+
+/**
  * The messages of a conversation, scoped to the folder being viewed.
  *
  * `folder` is part of the cache key as well as the request: Trash shows only the
@@ -237,6 +364,24 @@ export function useUpdateEmail() {
 			await qc.cancelQueries({
 				queryKey: ["emails", mailboxId],
 				predicate: isListQuery,
+			});
+			// And any in-flight GET of this message or a conversation, such as a
+			// hover prefetch: one that resolved after this write would cache the
+			// old read/starred state as fresh. A cancelled query keeps what the
+			// cache held and drops the late answer.
+			// Only queries nothing is watching, which is what a prefetch is: the
+			// reader's own detail and thread loads have an observer and keep going,
+			// so toggling a star never blanks the open conversation.
+			const unwatched = (query: { getObserversCount: () => number }) =>
+				query.getObserversCount() === 0;
+			await qc.cancelQueries({
+				queryKey: queryKeys.emails.detail(mailboxId, id),
+				exact: true,
+				predicate: unwatched,
+			});
+			await qc.cancelQueries({
+				queryKey: ["emails", mailboxId, "thread"],
+				predicate: unwatched,
 			});
 
 			// Snapshot current email list caches for rollback

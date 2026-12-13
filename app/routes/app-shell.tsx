@@ -14,7 +14,7 @@
  * frame, and put page-specific controls in their own toolbar.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { AppTabBar } from "~/components/AppNav";
@@ -36,7 +36,47 @@ import { useInboxUnread } from "~/queries/products";
 import api from "~/services/api";
 import { useLicence } from "~/queries/licence";
 import LicenceLockScreen from "~/components/licence/LicenceLockScreen";
-import MfaEnrollmentScreen from "~/components/auth/MfaEnrollmentScreen";
+
+/*
+  Only shown when the deployment requires two-factor and this account has none,
+  so it loads on demand: it carries the passkey and authenticator settings and
+  the QR encoder (about 17 KB gzip) that no other signed-in page needs up front.
+*/
+const MfaEnrollmentScreen = lazy(() =>
+	import("~/components/auth/MfaEnrollmentScreen").catch(() => ({
+		// The chunk failed (offline, or a deploy replaced it). This screen is the
+		// only thing an account that must enrol can reach, so it must never end
+		// on a dead error page: offer a retry and keep Sign out working.
+		default: MfaEnrollmentFallback,
+	})),
+);
+
+function MfaEnrollmentFallback({ onSignOut, loading = false }: { onSignOut?: () => void; loading?: boolean }) {
+	const button = "inline-flex h-11 items-center rounded-[6px] px-4 text-sm font-medium sm:h-9";
+	return (
+		<main className="flex min-h-dvh flex-col items-center justify-center gap-4 p-6 text-center">
+			<p className="text-sm text-text-secondary" aria-live="polite">
+				{loading ? "Loading two-factor set-up…" : "The two-factor set-up screen could not load."}
+			</p>
+			<div className="flex gap-2">
+				{loading ? null : (
+					<button
+						type="button"
+						className={cn(button, "bg-accent text-accent-foreground hover:bg-accent-hover")}
+						onClick={() => window.location.reload()}
+					>
+						Try again
+					</button>
+				)}
+				{onSignOut ? (
+					<button type="button" className={cn(button, "border border-border hover:bg-bg-muted")} onClick={onSignOut}>
+						Sign out
+					</button>
+				) : null}
+			</div>
+		</main>
+	);
+}
 
 export default function AppShell() {
 	const user = useDashboardUser();
@@ -122,7 +162,11 @@ export default function AppShell() {
 	}
 	// Two-factor required and not set up: only the enrolment screen works.
 	if (user?.mfaEnrollmentRequired) {
-		return <MfaEnrollmentScreen onSignOut={onSignOut} />;
+		return (
+			<Suspense fallback={<MfaEnrollmentFallback onSignOut={onSignOut} loading />}>
+				<MfaEnrollmentScreen onSignOut={onSignOut} />
+			</Suspense>
+		);
 	}
 
 	return (

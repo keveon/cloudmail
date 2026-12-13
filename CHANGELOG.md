@@ -18,11 +18,164 @@ A release heading can carry two flags:
 Format, read by scripts/release-notes.mjs and the licence server's release
 feed. Each release is "## X.Y.Z - YYYY-MM-DD", then optional " [security]" and
 " [manual]". A release is made by bumping "version" in package.json and adding
-its entry here in the same pull request; the template sync then tags the public
+its entry here in the same pull request; on merge, release.yml tags the
 repository and publishes the GitHub Release. Patch: fixes only. Minor: new
 features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
+
+## 1.17.0 - 2026-12-13
+
+### Added
+
+- **Conversations open faster.** Resting the pointer on a row for a moment,
+  or pressing it on a phone, loads that conversation in the background, so
+  it shows at once when you open it. Loading marks nothing read.
+- **Previous and next conversation in the reader.** Up and down arrows beside
+  Back step to the conversation above or below in the list, like `k` and `j`.
+- **Attachments from the whole conversation in one place.** When files came in
+  over several messages, an "Attachments" strip above the thread lists them
+  all, so you don't have to scroll to find the one sent three replies ago.
+- **Number keys switch inbox tabs.** In the Inbox, `1` opens the first split
+  tab, `2` the second, and so on.
+
+### Changed
+
+- **Print covers the whole conversation.** Print now prints every message,
+  oldest first, each with its own sender, recipients, date and attachment
+  names. Drafts are left out.
+## 1.16.3 - 2026-12-13
+
+### Fixed
+
+- **A send interrupted mid-delivery no longer sits in Scheduled forever.** If
+  the Worker stopped while handing a scheduled or undo-window message to the
+  provider, the message stayed in Scheduled with no error. After 10 minutes it
+  now moves to Sent marked "delivery was interrupted". It is not sent again,
+  because the provider may already have accepted it.
+- **Mail moved back into Trash gets a fresh 30-day clock.** A message taken out
+  of Trash with a normal move and later moved back in kept its old trash date,
+  so the retention sweep could delete it right away. Moves now clear the date
+  when a message leaves Trash and set it when one enters.
+- **Subject threading matches whole addresses.** Mail without reply headers
+  could join another person's conversation with the same subject when one
+  address contained the other (`bob@` and `jimbob@`).
+- **Deleted mailboxes leave no alarm behind.** Deleting a mailbox now also
+  cancels its pending alarm, so a mailbox re-created at the same address does
+  not inherit it.
+- **`page` and `limit` with decimals no longer fail.** `?limit=10.5` on the
+  list and search API returned a server error; it is now rounded down.
+
+## 1.16.2 - 2026-12-13
+
+### Changed
+
+- **Faster mail lists on big mailboxes.** The conversation list no longer scans
+  and copies every message in the mailbox on each page; it reads only the
+  folder's conversations. On a 50,000-message test mailbox a page went from
+  about 530 ms to 300 ms, with the same results.
+- **Faster folder counts.** The sidebar's unread and total counts come from an
+  index instead of a pass over every message (about 40 ms to 1 ms at 50,000
+  messages).
+- **One round trip less per list, search and label view.** The page and its
+  count are requested at the same time.
+- **Quicker mailbox start-up.** Applied migrations are read in one query
+  instead of one query per migration each time a mailbox wakes.
+- **Smaller pages.** The two-factor set-up screen and the validation library no
+  longer load on every signed-in page (about 28 KB gzip less on the inbox).
+
+## 1.16.1 - 2026-12-13
+
+### Changed
+
+- **One bold line per list row.** As in Zero, the sender is bold on an unread
+  row and medium on a read one, and the subject stays regular weight. Unread
+  subjects are full ink and read ones grey, so the list is calmer and still
+  shows what is new.
+
+## 1.16.0 - 2026-12-13
+
+### Changed
+
+- **Filters are filled tiles.** Unread, Starred, Attachments and the sort
+  control under the list are filled with 8px corners and no outline, after
+  Zero's category bar, and a filter that is on turns solid blue.
+- **Compose is calmer.** Send is a smaller button that shows its shortcut on
+  it, Attach is a labelled button, recipient chips show a larger avatar at
+  body text size, and the window has rounder corners.
+## 1.15.1 - 2026-12-13
+
+### Changed
+
+- **Contacts show faces.** The Contacts page shows the same drawn face for
+  each address as the mail list does, instead of coloured initials. The
+  initials still show while a face loads, or when sender pictures are turned
+  off in Settings → Privacy. A contact card never gets a company logo or a
+  photo, because it is not a checked message.
+
+## 1.15.0 - 2026-12-13
+
+### Changed
+
+- **Mail uses Zero's icons.** The sidebar, list, toolbar, selection bar and
+  reader draw 32 filled icons taken from Zero (Mail-0/Zero, MIT, see
+  `LICENSES/MIT-Zero.txt`) in place of the outline set. They follow the text
+  colour, so they suit light and dark themes.
+- **Empty lists show one picture and one line.** An empty folder, label,
+  search, filter, Screener, Awaiting reply or All inboxes now shows Zero's
+  letter drawing, a title, a short line and at most one button.
+- **List rows are rounded and have no dividers.** The open row is tinted, the
+  thread size shows as `[4]` after the sender, and the date stays quiet.
+- **The reader header is calmer.** The subject is set in medium weight with
+  the thread size after it, and Reply, Reply all and Forward are filled
+  buttons with no outline.
+
+## 1.14.2 - 2026-12-13
+
+### Fixed
+
+- **The update pull request's tests pass again in your copy.** Four tests of
+  the updater added a setting to `wrangler.jsonc` by finding one line of the
+  shipped file, which an earlier update may have rewritten in your copy. They
+  failed there, so CI on the update pull request failed and automatic merging
+  waited. Nothing in the app changes.
+
+## 1.14.1 - 2026-12-13
+
+### Fixed
+
+- Remote image URLs with an escaped ampersand such as `&amp;#38;` are decoded
+  once, so the image proxy fetches the address the message gave.
+- The demo's settings merge ignores `__proto__`, `constructor` and
+  `prototype` keys.
+- The demo's HTML-to-text helper decodes `&amp;lt;` to the text `&lt;`
+  instead of `<`.
+- The TypeScript SDK trims trailing slashes from `baseUrl` without a regular
+  expression, which could run slowly on a long run of slashes.
+
+## 1.14.0 - 2026-12-13
+
+### Changed
+
+- **A new look.** Neutral greys in place of the blue-tinted ones, a deeper dark
+  theme, a blue accent in place of indigo and the Geist typeface in place of
+  Inter. On a computer, the folder pane, the message list and the open message
+  are now separate rounded panels on the page colour, and the top bar is part
+  of the page. The colours and layout follow Zero (MIT). Geist is bundled with
+  the app, so the app's own pages no longer load anything from Google Fonts.
+  The /docs pages still load Inter from Google Fonts.
+
+## 1.13.0 - 2026-12-13
+
+### Added
+
+- **A daily check-in with the licence server.** Every deployment now sends its
+  deployment id, its address, the app version and its licence status to
+  `licence.trycloudmail.com` once a day, from the 5-minute cron, starting with
+  the first cron run after a deploy. It does this whether or not anyone has
+  signed in. The answer changes nothing in the app: a failed check-in waits for
+  the next day and never locks anything. Nothing about your mail or your users
+  is sent.
 
 ## 1.12.1 - 2026-12-09
 

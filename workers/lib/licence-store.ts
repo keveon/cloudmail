@@ -2,7 +2,8 @@
  * Licence state in the global AuthDO (migration `0025_licence`): this
  * deployment's `deployment_id` and the signed token the licence server
  * issued for it. One row. Beside it, the free trial's signed dates
- * (migrations `0032_licence_trial`, `0033_licence_trial_checks`).
+ * (migrations `0032_licence_trial`, `0033_licence_trial_checks`), and the
+ * time of the last daily deployment ping (`0034_deployment_ping`).
  *
  * The licence KEY is never stored: it is sent once to the licence server on
  * activation (and deactivation) and dropped. Only the token it buys is kept.
@@ -212,6 +213,24 @@ export class LicenceStore {
 			if (!row) return false;
 			if (row.lastAttemptAt !== null && now - row.lastAttemptAt < minIntervalSeconds) return false;
 			this.sql.exec(`UPDATE licence SET last_attempt_at = ? WHERE id = 'default'`, now);
+			return true;
+		});
+	}
+
+	/**
+	 * Claim the daily deployment ping: true when no ping was attempted in the
+	 * last `minIntervalSeconds` (or ever), and the attempt is noted now, before
+	 * the call. A failed ping therefore waits for the next window.
+	 */
+	claimPing(now: number, minIntervalSeconds: number): boolean {
+		return this.transaction(() => {
+			const row = this.sql.exec(`SELECT last_attempt_at FROM deployment_ping WHERE id = 'default'`).toArray()[0];
+			if (row && now - Number(row.last_attempt_at) < minIntervalSeconds) return false;
+			this.sql.exec(
+				`INSERT INTO deployment_ping (id, last_attempt_at) VALUES ('default', ?)
+				 ON CONFLICT (id) DO UPDATE SET last_attempt_at = excluded.last_attempt_at`,
+				now,
+			);
 			return true;
 		});
 	}

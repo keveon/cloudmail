@@ -132,6 +132,8 @@ export interface ShortcutRow {
 	id: string;
 	read: boolean;
 	starred: boolean;
+	/** Set for a row that stands for a conversation of two or more messages. */
+	threadId?: string;
 }
 
 export interface ShortcutContext {
@@ -149,6 +151,11 @@ export interface ShortcutContext {
 	folder?: string;
 	/** False before a mailbox is in the URL; every mail action needs one. */
 	hasMailbox: boolean;
+	/**
+	 * How many split-inbox tabs the Inbox shows (Primary included), so `1`–`9`
+	 * only claim a key that has a tab behind it. Zero when there are none.
+	 */
+	inboxTabCount?: number;
 }
 
 export type ShortcutAction =
@@ -190,6 +197,8 @@ export type ShortcutAction =
 	| { type: "thread-expand"; expand: boolean }
 	/** `n` / `p` in an open conversation. */
 	| { type: "thread-step"; delta: 1 | -1 }
+	/** `1`–`9` in the Inbox: the split-inbox tab at that position, from 0. */
+	| { type: "inbox-tab"; index: number }
 	/** `v` / `l` / `.` */
 	| {
 			type: "menu";
@@ -334,6 +343,13 @@ export function resolveShortcut(
 
 	if (key === "g") return NOTHING("g");
 	if (key === "*") return NOTHING("*");
+
+	// Zero's number keys: `1` is the first inbox tab, `2` the second. Only in
+	// the Inbox, and only for a tab that exists, so a digit elsewhere stays free.
+	if (/^[1-9]$/.test(key) && context.folder === Folders.INBOX) {
+		const index = Number(key) - 1;
+		if (index < (context.inboxTabCount ?? 0)) return CLAIM({ type: "inbox-tab", index });
+	}
 
 	// List-wide keys: they need no message to act on.
 	switch (key) {
@@ -568,6 +584,13 @@ export const SHORTCUT_COMMANDS: readonly ShortcutCommand[] = [
 	{ id: "thread-prev", sequence: ["p"], title: "Previous message in the conversation", group: "Navigation", palette: false },
 	{ id: "thread-expand", sequence: [";"], title: "Expand every message in the conversation", group: "Navigation", palette: "action", keywords: ["thread", "open all"] },
 	{ id: "thread-collapse", sequence: [":"], title: "Collapse every message in the conversation", group: "Navigation", palette: "action", keywords: ["thread"] },
+	...Array.from({ length: 9 }, (_, i): ShortcutCommand => ({
+		id: `inbox-tab-${i + 1}`,
+		sequence: [String(i + 1)],
+		title: `Inbox tab ${i + 1}`,
+		group: "Navigation",
+		palette: false,
+	})),
 	{ id: "escape", sequence: ["Escape"], title: "Close the message, composer or dialog", group: "Navigation", palette: false },
 
 	// Selection

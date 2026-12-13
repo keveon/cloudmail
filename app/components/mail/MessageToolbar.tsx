@@ -8,33 +8,37 @@
 import { Link } from "react-router";
 import { composerPreloadProps } from "~/components/lazy";
 import {
-	Archive,
 	ArchiveRestore,
-	ArrowLeft,
 	Ban,
 	BellOff,
 	BellRing,
+	FolderInput,
+	MailX,
+	UserPlus,
+	Star,
+} from "lucide-react";
+import {
+	Archive,
+	ArrowLeft,
+	Bin as Trash2,
 	Check,
 	ChevronDown,
+	ChevronLeft,
+	ChevronRight,
 	Clock,
-	CornerUpLeft,
-	CornerUpRight,
-	FolderInput,
+	ExclamationCircle as ShieldAlert,
+	Forward as CornerUpRight,
 	Inbox,
 	Mail,
-	MailX,
-	MoreHorizontal,
-	UserPlus,
 	Pencil,
+	Plane2 as Send,
 	Printer,
+	Reply as CornerUpLeft,
 	ReplyAll,
-	Send,
-	ShieldAlert,
-	Star,
 	Tag,
-	Trash2,
+	ThreeDots as MoreHorizontal,
 	X,
-} from "lucide-react";
+} from "~/components/icons/zero";
 import { Folders } from "shared/folders";
 import { snoozePresets } from "shared/dates";
 import {
@@ -74,6 +78,12 @@ interface MessageToolbarProps {
 	onMarkSpam: () => void;
 	onNotSpam: () => void;
 	onPrint: () => void;
+	/**
+	 * Zero's up/down arrows: open the conversation above or below this one in
+	 * the list. Undefined at either end, which disables that arrow.
+	 */
+	onPrevConversation?: () => void;
+	onNextConversation?: () => void;
 	/**
 	 * Where this sender's unsubscribe link points, or undefined when the message
 	 * carries no `List-Unsubscribe` header.
@@ -213,6 +223,8 @@ export default function MessageToolbar({
 	onMarkSpam,
 	onNotSpam,
 	onPrint,
+	onPrevConversation,
+	onNextConversation,
 	unsubscribeHref,
 	addContactHref,
 	replyDestination,
@@ -423,6 +435,24 @@ export default function MessageToolbar({
 			<ToolButton label="Back to list" onClick={onClose}>
 				<ArrowLeft size={16} className="touch:size-5" />
 			</ToolButton>
+			{(onPrevConversation || onNextConversation) && (
+				<span className="contents max-md:hidden">
+					<ToolButton
+						label="Previous conversation (k)"
+						onClick={() => onPrevConversation?.()}
+						disabled={!onPrevConversation}
+					>
+						<ChevronLeft size={16} className="rotate-90" />
+					</ToolButton>
+					<ToolButton
+						label="Next conversation (j)"
+						onClick={() => onNextConversation?.()}
+						disabled={!onNextConversation}
+					>
+						<ChevronRight size={16} className="rotate-90" />
+					</ToolButton>
+				</span>
+			)}
 
 			<div className="mx-1.5 h-5 w-px bg-border max-md:hidden" aria-hidden />
 

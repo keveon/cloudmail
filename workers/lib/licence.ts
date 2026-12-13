@@ -37,6 +37,11 @@
  * `grace` lasts 7 days and then the token is `expired` and the app locks, so
  * aiming the app at a dead address is not a way around a revoked licence.
  *
+ * Once a day the cron also pings the licence server (`maybePingDeployment`,
+ * `POST /v1/deployment/ping`) with the deployment id, host, app version and
+ * status, licensed or not, so the vendor can count deployments nobody has
+ * opened. The answer is ignored.
+ *
  * What a lock covers is decided elsewhere: the API gate
  * (`workers/lib/licence-gate.ts`), the send gate (`./pre-send.ts`), the
  * scheduled-send alarm, the sequence cron and webhook delivery. The inbound
@@ -171,6 +176,8 @@ export interface LicenceRpc {
 	storeTrialToken(token: string, attempt?: string): Promise<LicenceRecord | null>;
 	recordTrialCheck(attempt?: string): Promise<LicenceRecord | null>;
 	finishTrialCheck(attempt: string): Promise<LicenceRecord | null>;
+	/** The daily deployment ping's claim (migration 0034). Absent on an older stub: no ping. */
+	claimDeploymentPing?(minIntervalSeconds: number): Promise<boolean>;
 }
 
 export function defaultLicenceRpc(env: LicenceEnv): LicenceRpc | null {
@@ -849,6 +856,67 @@ export async function maybeRefreshLicence(env: LicenceEnv, deps: LicenceDeps = {
 	} catch (e) {
 		console.error("licence refresh check failed:", (e as Error).message);
 		return "failed";
+	}
+}
+
+// ── the daily deployment ping ──────────────────────────────────────
+
+/** At most one deployment ping per this many seconds, across all isolates. */
+export const PING_INTERVAL_SECONDS = 24 * 60 * 60;
+
+export type PingOutcome = "sent" | "failed" | "skipped";
+
+/**
+ * Tell the licence server this deployment exists, once a day, from the cron:
+ * `POST /v1/deployment/ping` with the deployment id, its own host (from the
+ * deployment origin, never a request's), the app version and the licence
+ * status. It runs whether or not anyone has signed in, so the vendor can count
+ * deployments nobody has opened yet. The first cron tick after a deploy sends
+ * the first one.
+ *
+ * The AuthDO claim is taken before the call, so a failed ping is not retried
+ * until the next 24-hour window. The answer is only logged: a ping never
+ * changes the licence state or anything else. Skipped in a development build
+ * and without an AuthDO. Never throws.
+ */
+export async function maybePingDeployment(env: LicenceEnv, deps: LicenceDeps = {}): Promise<PingOutcome> {
+	if (import.meta.env.DEV && !enforcedInDev) return "skipped";
+	try {
+		const rpc = deps.rpc === undefined ? defaultLicenceRpc(env) : deps.rpc;
+		if (!rpc || typeof rpc.claimDeploymentPing !== "function") return "skipped";
+		if (!(await rpc.claimDeploymentPing(PING_INTERVAL_SECONDS))) return "skipped";
+		const record = await rpc.getLicence();
+		// Decided from the row just read, not the per-isolate cache, and without
+		// a caller's host: only the deployment's recorded address counts.
+		const { status } = await decideLicence(env, record, { ...deps, rpc, host: null });
+		if (status === "off") return "skipped";
+		const host = await pingHost(env);
+		const f = deps.fetch ?? fetch;
+		const res = await f(`${licenceServerUrl(env)}/v1/deployment/ping`, {
+			method: "POST",
+			headers: { "content-type": "application/json", accept: "application/json" },
+			body: JSON.stringify({ deployment_id: record.deploymentId, host, app_version: APP_VERSION, state: status }),
+			signal: AbortSignal.timeout(SERVER_TIMEOUT_MS),
+		});
+		// Drain the body so the connection is released; its content does not matter.
+		await res.body?.cancel().catch(() => {});
+		if (res.ok) return "sent";
+		console.warn(`deployment ping failed: http_${res.status}`);
+		return "failed";
+	} catch (e) {
+		console.warn("deployment ping failed:", (e as Error).message);
+		return "failed";
+	}
+}
+
+/** The deployment's own host from its origin (`APP_URL` or the recorded one), or null when none is known. */
+async function pingHost(env: LicenceEnv): Promise<string | null> {
+	const origin = await deploymentOrigin(env as Env);
+	if (!origin) return null;
+	try {
+		return normaliseHost(new URL(origin).hostname);
+	} catch {
+		return null;
 	}
 }
 

@@ -552,11 +552,18 @@ function slugify(text: string) { // can return "" for non-alphanumeric input
 		.replace(/--+/g, "-").replace(/^-+/, "").replace(/-+$/, "");
 }
 
+/**
+ * An integer query parameter, or undefined when absent or not an integer.
+ *
+ * `page` and `limit` end up bound to SQLite `LIMIT`/`OFFSET`, which throws
+ * "datatype mismatch" on a non-integer, so `?limit=10.5` used to be a 500.
+ * Truncated rather than rejected, matching how the DO already clamps ranges.
+ */
 function intQuery(c: AppContext, key: string): number | undefined {
 	const v = c.req.query(key);
 	if (!v) return undefined;
-	const n = Number(v);
-	return Number.isNaN(n) ? undefined : n;
+	const n = Math.trunc(Number(v));
+	return Number.isFinite(n) ? n : undefined;
 }
 
 function boolQuery(c: AppContext, key: string): boolean | undefined {
@@ -2354,21 +2361,31 @@ app.get("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 	};
 
 	if (threaded && folder) {
-		const emails = await (stub as any).getThreadedEmails({
-			folder, page, limit, sortColumn, sortDirection, ...filters,
-		});
-		// The count has to carry the same filters or the pager offers pages the
-		// filtered query cannot fill.
-		const totalCount = await (stub as any).countThreadedEmails(folder, filters);
+		// Both RPCs go out together: they are independent reads of the same
+		// object, so issuing the count only after the page came back added a
+		// full Worker→DO round trip to every list view.
+		const [emails, totalCount] = await Promise.all([
+			(stub as any).getThreadedEmails({
+				folder, page, limit, sortColumn, sortDirection, ...filters,
+			}),
+			// The count has to carry the same filters or the pager offers pages the
+			// filtered query cannot fill.
+			(stub as any).countThreadedEmails(folder, filters),
+		]);
+		return c.json({ emails, totalCount });
+	}
+	if (folder) {
+		const [emails, totalCount] = await Promise.all([
+			stub.getEmails({
+				folder, thread_id, page, limit, sortColumn, sortDirection, ...filters,
+			}),
+			stub.countEmails({ folder, thread_id, ...filters }),
+		]);
 		return c.json({ emails, totalCount });
 	}
 	const emails = await stub.getEmails({
 		folder, thread_id, page, limit, sortColumn, sortDirection, ...filters,
 	});
-	if (folder) {
-		const totalCount = await stub.countEmails({ folder, thread_id, ...filters });
-		return c.json({ emails, totalCount });
-	}
 	return c.json(emails);
 });
 
@@ -2995,12 +3012,15 @@ app.get("/api/v1/mailboxes/:mailboxId/search", async (c: AppContext) => {
 		searchEmails: (o: typeof searchOpts & { page?: number; limit?: number }) => Promise<unknown>;
 		countSearchResults: (o: typeof searchOpts) => Promise<number>;
 	};
-	const emails = await stub.searchEmails({
-		...searchOpts,
-		page: intQuery(c, "page"),
-		limit: intQuery(c, "limit"),
-	});
-	const totalCount = await stub.countSearchResults(searchOpts);
+	// Issued together; see the list route.
+	const [emails, totalCount] = await Promise.all([
+		stub.searchEmails({
+			...searchOpts,
+			page: intQuery(c, "page"),
+			limit: intQuery(c, "limit"),
+		}),
+		stub.countSearchResults(searchOpts),
+	]);
 	return c.json({ emails, totalCount });
 });
 
@@ -3044,15 +3064,17 @@ app.get("/api/v1/mailboxes/:mailboxId/labels/:labelId/emails", async (c: AppCont
 		starred: boolQuery(c, "starred"),
 		has_attachment: boolQuery(c, "has_attachment"),
 	};
-	const emails = await stub.getEmailsByLabel(labelId, {
-		page: intQuery(c, "page"),
-		limit: intQuery(c, "limit"),
-		sortColumn: c.req.query("sortColumn") as any,
-		sortDirection: normalizeSortDirection(c.req.query("sortDirection")),
-		...filters,
-	});
-	// Same filters as the list, so the pager cannot offer an empty page.
-	const totalCount = await stub.countEmailsByLabel(labelId, filters);
+	const [emails, totalCount] = await Promise.all([
+		stub.getEmailsByLabel(labelId, {
+			page: intQuery(c, "page"),
+			limit: intQuery(c, "limit"),
+			sortColumn: c.req.query("sortColumn") as any,
+			sortDirection: normalizeSortDirection(c.req.query("sortDirection")),
+			...filters,
+		}),
+		// Same filters as the list, so the pager cannot offer an empty page.
+		stub.countEmailsByLabel(labelId, filters),
+	]);
 	return c.json({ emails, totalCount });
 });
 

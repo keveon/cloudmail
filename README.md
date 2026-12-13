@@ -5,21 +5,13 @@
       <img src="docs/images/logo.svg" alt="cloudmail" height="72">
     </picture>
   </a>
-  <h1>cloudmail: business email on your own domain, in your own Cloudflare account</h1>
-  <p>
-    <strong>The Google Workspace and Outlook alternative for email.</strong><br>
-    Mailboxes for your team and your AI agents, with AI-drafted replies. Self-hosted, and paid once.
-  </p>
-  <p>
-    <a href="https://trycloudmail.com/pricing"><img src="docs/images/button-buy.svg" alt="Buy a licence, from $9" height="44"></a>
-    &nbsp;
-    <a href="https://demo.trycloudmail.com"><img src="docs/images/button-demo.svg" alt="Try the live demo" height="44"></a>
-    &nbsp;
-    <a href="https://trycloudmail.com"><img src="docs/images/button-site.svg" alt="Visit trycloudmail.com" height="44"></a>
-  </p>
-  <p>
-    <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/cloudmail-hq/cloudmail"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" height="40"></a>
-  </p>
+  <p><a href="README.zh-CN.md">简体中文</a></p>
+  <h1>One inbox for all your domains on Cloudflare</h1>
+  <p>Read mail for several projects in one place. Hit Reply and the address matches the mailbox that received it.<br>
+    Give teammates their own logins and agents their own mailboxes, with a person approving sends.</p>
+  <p><a href="https://deploy.workers.cloudflare.com/?url=https://github.com/cloudmail-hq/cloudmail"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" height="40"></a></p>
+  <p>Try it for 7 days without a card. Then pay once per deployment, $9 for one domain or $29 for unlimited domains.<br>
+    No per-user fee. Budget about $5/month for Cloudflare Workers Paid, plus any extra usage.</p>
   <p>
     <a href="https://demo.trycloudmail.com">Live demo</a> ·
     <a href="https://trycloudmail.com/features">Features</a> ·
@@ -65,7 +57,7 @@ no card. After that it needs a licence, paid once.
     </td>
     <td width="50%" valign="top">
       <strong>Paid once</strong><br>
-      $9 or $29, once. No per-seat fee, so adding a person or an agent costs nothing.
+      $9 or $29, once. No per-seat fee from us. Cloudflare usage still applies.
     </td>
   </tr>
   <tr>
@@ -224,7 +216,7 @@ Full comparisons: [Google Workspace](https://trycloudmail.com/compare/google-wor
 
 ## Replacing Gmail "Send mail as"
 
-Google removes Gmail's "Send mail as" for addresses it does not host in January 2027. If your domain forwards into Gmail through Cloudflare Email Routing, cloudmail keeps receiving there and sends from your own address through Amazon SES or Resend. [What changes, and what each alternative costs](https://trycloudmail.com/gmail-send-as-alternative).
+Google removes Gmail's "Send mail as" for addresses it does not host in January 2027. If your domain forwards into Gmail through Cloudflare Email Routing, cloudmail can receive your mail through Email Routing instead. Send from your own address through Cloudflare Email Service, Amazon SES or Resend. [What changes, and what each alternative costs](https://trycloudmail.com/gmail-send-as-alternative).
 
 ## Deploy
 
@@ -342,7 +334,7 @@ You also need a domain on Cloudflare DNS (Cloudflare limits Email Routing to 200
 
 - **Your account, your data.** Every resource above is in your Cloudflare account. Mailboxes are isolated from each other at the storage level.
 - **Stack.** React 19, React Router 7, Tailwind CSS 4, TanStack Query, TipTap on the front; Hono, Durable Objects (SQLite), R2, KV, Vectorize, Workers AI and the Agents SDK on the Worker.
-- **Licence check-in.** The only call to us. During the free trial: the deployment id, host name, Cloudflare account id and app version, to start the trial and to read its dates again once a day. With a licence: the key once at activation, then a daily refresh that sends the same details. See [Licence](#licence).
+- **Licence check-in.** The only call to us. During the free trial: the deployment id, host name, Cloudflare account id and app version, to start the trial and to read its dates again once a day. With a licence: the key once at activation, then a daily refresh that sends the same details. And from every deployment, signed in or not, once a day: the deployment id, its address, the app version and its licence status. See [Licence](#licence).
 
 ## Upgrade, back up, uninstall
 
@@ -361,7 +353,7 @@ You also need a domain on Cloudflare DNS (Cloudflare limits Email Routing to 200
 
 ## Questions
 
-**Is cloudmail a Google Workspace or Microsoft 365 alternative?** For email, yes: mailboxes on your own domains, shared inboxes, search and a phone app. It has no calendar, documents or calls.
+**Is cloudmail a Google Workspace or Microsoft 365 alternative?** For email, yes: mailboxes on your own domains, shared inboxes, search and a phone app. It includes a calendar and contacts. You’ll need other tools for documents and calls.
 
 **Where is my mail stored?** In your Cloudflare account: one database per mailbox, and attachments in your R2 bucket.
 
@@ -399,6 +391,7 @@ cloudmail is fair source, under the [Fair Core License](LICENSE):
   - If the licence server can't be reached when a new deployment first asks, the deployment stays locked and asks again on the next request, at most once a minute. Once the statement is stored, the trial needs no further contact.
 - **Activation.** An administrator pastes the licence key in the onboarding wizard (after **Connect Cloudflare**) or at **Settings → Licence**. The app sends the key once to the licence server, together with this deployment's id, its host name and the connected Cloudflare account id. It gets back a signed token bound to this deployment and host. Only the token is stored, in the auth Durable Object. The key is never stored or logged.
 - **Checks.** The app verifies the token offline against public keys bundled in `shared/licence-keys.ts`, and never fetches keys at runtime. The 5-minute cron refreshes it once a day, as does the first request after `refresh_after`. A token is valid for 30 days and is extended at each refresh. That is a check-in, not a renewal: there is nothing to pay again.
+- **Daily check-in.** Every deployment sends its deployment id, its address (host name, or none while it is not known yet), the app version and its licence status (for example `trial` or `active`) to `licence.trycloudmail.com` once a day, from the cron. It does this from the first cron run after a deploy, whether or not anyone has signed in, so we can count deployments. The answer changes nothing: if the call fails, the app waits for the next day, and the licence state stays as it was.
 - **When a check fails.** The app keeps working, and it keeps trying. If the licence server can't be reached, or answers with an error, an activated deployment never locks, however long that lasts: your mail does not depend on our server being there. Once the token is past its 30 days, admins see a banner, "The licence server can't be reached", and nothing else changes.
 - **What does lock.** An answer from the licence server that the licence is no longer good: revoked (a lost dispute, a deactivation, a key moved to another deployment). A deployment with no licence locks when its free trial ends.
 - **What still needs the licence server.** Starting the free trial, activating a key, moving a licence to a new deployment or host name, and upgrading Solo to Unlimited.
@@ -415,7 +408,7 @@ cloudmail is fair source, under the [Fair Core License](LICENSE):
 
 ### Licence and trademarks
 
-cloudmail is licensed under the Fair Core License, version 1.0, with Apache 2.0 as its future licence (FCL-1.0-ALv2); see [LICENSE](LICENSE). Third-party licence texts are in [LICENSES/](LICENSES/Apache-2.0.txt).
+cloudmail is licensed under the Fair Core License, version 1.0, with Apache 2.0 as its future licence (FCL-1.0-ALv2); see [LICENSE](LICENSE). Third-party licence texts are in [LICENSES/](LICENSES/Apache-2.0.txt): the interface's palette and layout are adapted from [Zero](https://github.com/Mail-0/Zero) (MIT, [LICENSES/MIT-Zero.txt](LICENSES/MIT-Zero.txt)), and the Geist typeface is under the SIL Open Font License ([LICENSES/OFL-1.1-Geist.txt](LICENSES/OFL-1.1-Geist.txt)).
 
 cloudmail is not affiliated with, endorsed by or sponsored by Cloudflare, Google or Microsoft. Cloudflare is a trademark of Cloudflare, Inc. Google Workspace is a trademark of Google LLC. Microsoft 365 and Outlook are trademarks of Microsoft Corporation.
 

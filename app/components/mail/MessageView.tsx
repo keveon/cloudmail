@@ -13,6 +13,7 @@ import { canMoveMessageInto, Folders, getFolderDisplayName, isOutboundFrom } fro
 import { formatSnoozeReturn } from "shared/dates";
 import { parseSpamSignals } from "shared/spam";
 import { replyRecipients, replyToDiffersFromSender } from "shared/headers";
+import ThreadAttachments from "~/components/mail/ThreadAttachments";
 import MessageCard from "~/components/mail/MessageCard";
 import MessageToolbar from "~/components/mail/MessageToolbar";
 import DeliveryTimeline from "~/components/mail/DeliveryTimeline";
@@ -35,7 +36,13 @@ import {
 	prepareEmailHtml,
 	sanitizeInlineHtml,
 } from "~/lib/email-html";
-import { escapeHtml, splitEmailList, toEmailListValue } from "~/lib/utils";
+import {
+	escapeHtml,
+	formatBytes,
+	getNonInlineAttachments,
+	splitEmailList,
+	toEmailListValue,
+} from "~/lib/utils";
 import { useBlockSender } from "~/queries/blocked-senders";
 import {
 	useDeleteEmail,
@@ -47,6 +54,7 @@ import {
 	useSnoozeEmail,
 	useThreadReplies,
 	useUnsnoozeEmail,
+	useMarkThreadRead,
 	useUpdateEmail,
 } from "~/queries/emails";
 import { useFolders } from "~/queries/folders";
@@ -110,7 +118,12 @@ export default function MessageView({
 	const { data: email, error: emailError } = useEmail(mailboxId, emailId);
 	// Scoped to the folder on screen: in Trash a conversation shows only its
 	// trashed messages, so deleting one no longer reads as deleting the thread.
-	const { data: threadRaw } = useThreadReplies(
+	const {
+		data: threadRaw,
+		isPending: threadPending,
+		isError: threadFailed,
+		refetch: refetchThread,
+	} = useThreadReplies(
 		mailboxId,
 		email?.thread_id,
 		folderId,
@@ -121,6 +134,7 @@ export default function MessageView({
 	const { data: emailLabels = [] } = useEmailLabels(mailboxId, emailId);
 
 	const updateEmail = useUpdateEmail();
+	const markThreadRead = useMarkThreadRead();
 	const deleteEmail = useDeleteEmail();
 	const restoreEmail = useRestoreEmail();
 	const moveEmail = useMoveEmail();
@@ -136,6 +150,34 @@ export default function MessageView({
 	const sendWithUndo = useSendWithUndo();
 
 	const { closePanel, startCompose } = useUIStore();
+	// The list's rows, in order, for the reader's previous/next arrows. The
+	// same list `j` and `k` walk, so the arrows and the keys always agree.
+	const navigableRows = useUIStore((state) => state.navigableRows);
+	const selectEmail = useUIStore((state) => state.selectEmail);
+	const setCursorEmailId = useUIStore((state) => state.setCursorEmailId);
+	// By message id first. A reply that arrives while this is open makes the
+	// newest message the conversation's row, so fall back to the thread id, or
+	// the arrows would vanish with neighbours still in the list.
+	const byId = navigableRows.findIndex((row) => row.id === emailId);
+	const rowIndex =
+		byId !== -1 || !email?.thread_id
+			? byId
+			: navigableRows.findIndex((row) => row.threadId === email.thread_id);
+	const stepTo = (delta: 1 | -1) => {
+		const target = rowIndex === -1 ? undefined : navigableRows[rowIndex + delta];
+		if (!target) return undefined;
+		return () => {
+			setCursorEmailId(target.id);
+			selectEmail(target.id);
+			// Opening it this way reads it, as a click in the list does. The row
+			// reports unread for its whole conversation, so mark the thread.
+			if (!target.read) {
+				const threadId = target.threadId;
+				if (threadId) markThreadRead.mutate({ mailboxId, threadId });
+				else updateEmail.mutate({ mailboxId, id: target.id, data: { read: true } });
+			}
+		};
+	};
 
 	const noteThread = useCommandPaletteStore((state) => state.noteThread);
 	useEffect(() => {
@@ -709,16 +751,35 @@ export default function MessageView({
 		);
 	};
 
+	/**
+	 * Print the whole conversation, oldest first, as Zero does: one header for
+	 * the subject, then each message with its own From/To/Date, its body and the
+	 * names of its attachments. A single message prints the same way.
+	 */
 	const handlePrint = () => {
-		const prepared = prepareEmailHtml(email.body, {
-			mailboxId,
-			emailId: email.id,
-			attachments: email.attachments,
-			// Printing is an explicit act, so remote images are fair game here,
-			// through the proxy like everywhere else.
-			allowRemoteImages: true,
-			imageProxy: email.image_proxy,
-		});
+		// A thread's other messages arrive in a second query. Printing before it
+		// lands would silently leave the replies out, and a print can't update.
+		// `thread_count` lives only on list rows, so the thread query's own state
+		// is the test: it runs whenever the message has a thread id.
+		// Only when nothing has loaded yet: a refetch that fails after a good load
+		// keeps the earlier messages, and those are fine to print.
+		if (email.thread_id && threadRaw === undefined && (threadPending || threadFailed)) {
+			if (threadFailed) {
+				showToast({
+					kind: "error",
+					message: "Couldn't load the whole conversation to print.",
+					action: { label: "Retry", onClick: () => void refetchThread() },
+				});
+			} else {
+				showToast({ kind: "info", message: "Still loading the conversation. Try Print again in a moment." });
+			}
+			return;
+		}
+		// Drafts are not part of what was said, nor are discarded ones in Trash.
+		const printable = [...messages]
+			.filter((msg) => msg.folder_id !== Folders.DRAFT && !discardedDraftIds.has(msg.id))
+			.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+		if (printable.length === 0) printable.push(email);
 
 		const frame = document.createElement("iframe");
 		frame.style.position = "fixed";
@@ -739,35 +800,65 @@ export default function MessageView({
 		 * This frame is a bare `about:blank`, so it inherits the app's origin —
 		 * anything that executes here has the session, the API and the DOM.
 		 *
-		 * Both halves of the document therefore need handling, and neither had it:
+		 * Both halves of the document therefore need handling:
 		 *
 		 * - Header fields are escaped. A subject of `</style><img src=x onerror=…>`
-		 *   previously broke out of the `<title>` and ran.
-		 * - The body is sanitised. `prepareEmailHtml` only rewrites `img src` for
+		 *   would otherwise break out of the `<title>` and run.
+		 * - Each body is sanitised. `prepareEmailHtml` only rewrites `img src` for
 		 *   `cid:` resolution and remote-image blocking; the DOMPurify pass lives in
-		 *   `EmailIframe`, which this path does not go through. So the stored body
-		 *   was reaching a same-origin document untouched.
+		 *   `EmailIframe`, which this path does not go through.
 		 */
 		const field = (value: string | null | undefined) =>
 			escapeHtml(value ?? "");
-		const safeBody = sanitizeInlineHtml(prepared.html);
+
+		const sections = printable.map((msg) => {
+			// Mail this mailbox wrote may be plain text; the reader converts it the
+			// same way (MessageCard), so paragraphs and lists survive the print.
+			const ownMail = msg.folder_id === Folders.SENT || msg.folder_id === Folders.DRAFT;
+			const prepared = prepareEmailHtml(ownMail ? bodyAsHtml(msg.body) : msg.body, {
+				mailboxId,
+				emailId: msg.id,
+				attachments: msg.attachments,
+				// Printing is an explicit act, so remote images are fair game here,
+				// through the proxy like everywhere else.
+				allowRemoteImages: true,
+				imageProxy: msg.image_proxy,
+			});
+			const files = getNonInlineAttachments(msg.attachments);
+			return `<section class="msg">
+				<div class="meta">
+					<div><strong>From:</strong> ${field(msg.sender)}</div>
+					<div><strong>To:</strong> ${field(msg.recipient)}</div>
+					${msg.cc ? `<div><strong>Cc:</strong> ${field(msg.cc)}</div>` : ""}
+					<div><strong>Date:</strong> ${field(msg.date)}</div>
+				</div>
+				${sanitizeInlineHtml(prepared.html)}
+				${
+					files.length
+						? `<div class="files"><strong>Attachments:</strong> ${files
+								.map((f) => `${field(f.filename)} (${field(formatBytes(f.size))})`)
+								.join(", ")}</div>`
+						: ""
+				}
+			</section>`;
+		});
 
 		doc.open();
 		doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${
 			field(email.subject) || "Message"
 		}</title><style>
 			body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12pt; padding: 24px; }
-			.meta { border-bottom: 1px solid #ccc; margin-bottom: 16px; padding-bottom: 8px; font-size: 10pt; color: #444; }
+			h1 { font-size: 14pt; margin: 0 0 4px; }
+			.count { font-size: 10pt; color: #666; margin: 0 0 16px; }
+			.msg { border-top: 1px solid #ccc; padding-top: 12px; margin-top: 16px; }
+			.msg + .msg { break-before: auto; }
+			.meta { margin-bottom: 12px; font-size: 10pt; color: #444; }
+			.files { margin-top: 12px; font-size: 10pt; color: #444; }
 			img { max-width: 100%; }
 		</style></head><body>
-			<h1 style="font-size:14pt;margin:0 0 8px">${field(email.subject) || "(no subject)"}</h1>
-			<div class="meta">
-				<div><strong>From:</strong> ${field(email.sender)}</div>
-				<div><strong>To:</strong> ${field(email.recipient)}</div>
-				${email.cc ? `<div><strong>Cc:</strong> ${field(email.cc)}</div>` : ""}
-				<div><strong>Date:</strong> ${field(email.date)}</div>
-			</div>
-			${safeBody}
+			<h1>${field(email.subject) || "(no subject)"}</h1>
+			${printable.length > 1 ? `<p class="count">${printable.length} messages</p>` : ""}
+			${sections.join("\n")}
 		</body></html>`);
 		doc.close();
 
@@ -1015,6 +1106,8 @@ export default function MessageView({
 				moveTargets={moveTargets}
 				isSending={isSending}
 				onClose={closePanel}
+				onPrevConversation={stepTo(-1)}
+				onNextConversation={stepTo(1)}
 				onReply={() => startCompose({ mode: "reply", originalEmail: lastInbound })}
 				onReplyAll={() =>
 					startCompose({ mode: "reply-all", originalEmail: lastInbound })
@@ -1122,15 +1215,19 @@ export default function MessageView({
 			  share the same column.
 			*/}
 			<div className="shrink-0 border-b border-border px-4 py-2.5">
-				<h2 className="break-words text-xl font-semibold leading-snug tracking-tight text-text-primary [overflow-wrap:anywhere]">
+				{/* Zero's header: a medium-weight subject with the thread size after
+				    it in quiet brackets, instead of a separate "4 messages" line. */}
+				<h2 className="break-words text-lg font-medium leading-snug tracking-tight text-text-primary [overflow-wrap:anywhere]">
 					{email.subject?.trim() || "(no subject)"}
-				</h2>
-				<div className="mt-1 flex flex-wrap items-center gap-2 empty:mt-0">
 					{hasThread && (
-						<span className="text-[11px] font-light text-text-tertiary">
-							{messages.length} messages
+						<span className="ml-1.5 font-normal tabular-nums text-text-tertiary">
+							<span aria-hidden>[{messages.length}]</span>
+							{/* A space first, so a screen reader never runs the count into the text before it. */}
+							<span className="sr-only">{` (${messages.length} messages)`}</span>
 						</span>
 					)}
+				</h2>
+				<div className="mt-1 flex flex-wrap items-center gap-2 empty:mt-0">
 					{email.snoozed_until && (
 						<span className="rounded-[4px] bg-accent-subtle px-1.5 py-0.5 text-[11px] font-semibold text-accent-subtle-fg">
 							{formatSnoozeReturn(email.snoozed_until)}
@@ -1290,6 +1387,11 @@ export default function MessageView({
 						email.folder_id === Folders.TRASH ||
 						folderId === Folders.DRAFT
 					}
+				/>
+				<ThreadAttachments
+					mailboxId={mailboxId}
+					messages={messages.filter((msg) => !draftIds.has(msg.id))}
+					onPreview={setPreview}
 				/>
 				{messages.map((msg) => {
 					const isDraft = draftIds.has(msg.id);

@@ -906,6 +906,20 @@ const MIGRATIONS: AuthMigration[] = [
 			finished_at INTEGER
 		)`,
 	] },
+	/**
+	 * The daily deployment ping (`maybePingDeployment` in
+	 * `workers/lib/licence.ts`): when this deployment last told the licence
+	 * server it exists. One row, Unix seconds. The cron claims it before the
+	 * call, so ticks and isolates send at most one ping a day. A side table
+	 * rather than ALTER TABLE ADD COLUMN, so the migration is idempotent like
+	 * its neighbours. Append-only.
+	 */
+	{ name: "0034_deployment_ping", statements: [
+		`CREATE TABLE IF NOT EXISTS deployment_ping (
+			id TEXT PRIMARY KEY CHECK (id = 'default'),
+			last_attempt_at INTEGER NOT NULL
+		)`,
+	] },
 ];
 
 /** `meta` key for the deployment's security policy (JSON). See `SecurityPolicy`. */
