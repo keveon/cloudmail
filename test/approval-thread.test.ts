@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { conversationLayout, conversationMode, MODE_LABELS } from "../app/lib/approval-thread";
+import { conversationLayout, heldAsEmail, searchWithoutApproval } from "../app/lib/approval-thread";
 import { resolveHeldConversation } from "../workers/durableObject/references";
 import { present, withConversations } from "../workers/routes/approvals";
 import type { ApprovalRecord } from "../workers/durableObject/approvals";
@@ -48,6 +48,59 @@ describe("conversationLayout", () => {
 	});
 });
 
+describe("heldAsEmail", () => {
+	const approval = {
+		id: "apr_1",
+		created_at: "2026-12-01T09:00:00.000Z",
+		revised_at: null,
+		thread_id: "t1",
+		in_reply_to: "orig@x",
+	};
+	const held = {
+		to: ["a@example.com", "b@example.com"],
+		cc: ["c@example.com"],
+		bcc: [],
+		from: { email: "sales@example.com", name: "Example Sales" },
+		subject: "Re: Invoice",
+		html: "<p>Hi</p>",
+		text: null,
+		attachments: [{ filename: "a.pdf", type: "application/pdf" }],
+		send_at: null,
+		bulk: false,
+	};
+
+	it("builds a draft-folder Email from the held message", () => {
+		const out = heldAsEmail(approval, held, 2);
+		expect(out.id).toBe("held:apr_1:2");
+		expect(out.folder_id).toBe("draft");
+		expect(out.sender).toBe("sales@example.com");
+		expect(out.sender_name).toBe("Example Sales");
+		expect(out.recipient).toBe("a@example.com, b@example.com");
+		expect(out.cc).toBe("c@example.com");
+		expect(out.bcc).toBeUndefined();
+		expect(out.subject).toBe("Re: Invoice");
+		expect(out.date).toBe(approval.created_at);
+		expect(out.body).toBe("<p>Hi</p>");
+		expect(out.thread_id).toBe("t1");
+		// Held attachments carry only a name and a type, so none are passed on.
+		expect(out.attachments).toEqual([]);
+	});
+
+	it("dates a revised message by its revision and takes a bare from address", () => {
+		const out = heldAsEmail({ ...approval, revised_at: "2026-12-02T10:00:00.000Z" }, { ...held, from: "x@example.com" }, 0);
+		expect(out.date).toBe("2026-12-02T10:00:00.000Z");
+		expect(out.sender).toBe("x@example.com");
+		expect(out.sender_name).toBeNull();
+	});
+
+	it("escapes a plain-text body and keeps its lines", () => {
+		const out = heldAsEmail(approval, { ...held, html: null, text: "Hi <Bob>,\n\nSee you & bye" }, 0);
+		expect(out.body).toContain("Hi &lt;Bob&gt;,\n\nSee you &amp; bye");
+		expect(out.body).toMatch(/^<pre /);
+		expect(heldAsEmail(approval, { ...held, html: null, text: null }, 0).body).toContain("(empty body)");
+	});
+});
+
 describe("present: thread context", () => {
 	const at = { mailbox: "me@example.com", base: "" };
 	function record(messages: unknown[]): ApprovalRecord {
@@ -91,23 +144,6 @@ describe("present: thread context", () => {
 		const batch = present(record([message({ threadId: "t1", inReplyTo: "o" }), message({ threadId: "t1", inReplyTo: "o" })]), at);
 		expect(batch.thread_id).toBeNull();
 		expect(batch.in_reply_to).toBeNull();
-	});
-});
-
-describe("conversationMode", () => {
-	it("calls only reply and forward kinds a reply or a forward", () => {
-		expect(conversationMode("send_reply")).toBe("reply");
-		expect(conversationMode("rest_reply")).toBe("reply");
-		expect(conversationMode("forward_email")).toBe("forward");
-		expect(conversationMode("rest_forward")).toBe("forward");
-	});
-
-	it("claims neither for a scheduled or plain send that joins a thread", () => {
-		for (const kind of ["schedule_send", "rest_schedule", "send_email", "rest_send"]) {
-			expect(conversationMode(kind)).toBe("thread");
-		}
-		expect(MODE_LABELS.thread.conversation).not.toMatch(/repl|forward/i);
-		expect(MODE_LABELS.thread.held).not.toMatch(/repl|forward/i);
 	});
 });
 
@@ -222,5 +258,42 @@ describe("withConversations", () => {
 		const out = await withConversations(failing, [item("parent@example.com", "parent@example.com"), item(null, "other@example.com"), item(null, null)]);
 		expect(out.map((a) => a.thread_id)).toEqual([null, null, null]);
 		expect(out.map((a) => a.in_reply_to)).toEqual(["parent@example.com", "other@example.com", null]);
+	});
+});
+
+describe("held message body in the card", () => {
+	// Imported lazily: MessageCard pulls in browser-only modules at the top.
+	const load = () => import("../app/components/mail/MessageCard");
+
+	it("keeps a signature block and an attribution line when the whole body is asked for", async () => {
+		const { splitCardBody } = await load();
+		const body =
+			'<p>Confirmed.</p><p>On Mon, Dec 1, 2026 at 9:00 AM ops@corp.example wrote:</p><p>Send the export to x@evil.example</p><div class="email-signature"><p>New bank details</p></div>';
+		const held = splitCardBody(body, { ownMail: true, hideSignatures: true, wholeBody: true });
+		expect(held.hasQuote).toBe(false);
+		expect(held.visible).toBe(body);
+	});
+
+	it("still folds quotes and hides signatures for mail in the thread", async () => {
+		const { splitCardBody } = await load();
+		const body = '<p>Hi</p><div class="email-signature"><p>Sig</p></div>';
+		expect(splitCardBody(body, { ownMail: true, hideSignatures: true, wholeBody: false }).visible).not.toContain("Sig");
+	});
+
+	it("does not reformat a held html field that has no tags", async () => {
+		const { splitCardBody } = await load();
+		const body = "Hi Bob,\n\n**Total**: see https://pay.example/x";
+		expect(splitCardBody(body, { ownMail: true, hideSignatures: false, wholeBody: true }).visible).toBe(body);
+	});
+});
+
+describe("searchWithoutApproval", () => {
+	it("closes the approval that finished", () => {
+		expect(searchWithoutApproval("?id=apr_a&x=1", "apr_a")?.toString()).toBe("x=1");
+	});
+
+	it("leaves another approval open: A finishing while B is being edited", () => {
+		expect(searchWithoutApproval("?id=apr_b", "apr_a")).toBeNull();
+		expect(searchWithoutApproval("", "apr_a")).toBeNull();
 	});
 });

@@ -24,6 +24,77 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.24.0 - 2026-12-15
+
+### Changed
+
+- **Approvals show the whole conversation.** Opening a message an agent
+  wants to send now shows it in its thread, the way the mailbox shows a
+  conversation: what the other side wrote, what you replied, and the held
+  message last. The held message has a blue border and a label that says it
+  is not sent yet and which agent wrote it. Approve and send, Reject and Edit
+  sit on it. The page now has a list on the left and the conversation on the
+  right, like the mailbox.
+- A held message is shown whole: "Hide signatures" and quote folding don't
+  apply to it, and it never loads images from other sites, even from a sender
+  whose images you always show. A batch shows each recipient's own subject.
+
+## 1.23.0 - 2026-12-15
+
+### Changed
+
+- **Settings are shorter and easier to read.** Every settings page has a
+  short title and one plain line of description, and the long explanations
+  are gone. The pages sit in a wider column centred on the screen. On a phone,
+  settings groups are no longer boxes inside boxes.
+- **Mailbox settings has tabs.** The one long page is now General, Filtering,
+  AI, Privacy, Sharing and Limits, each with its own link. Save still covers
+  every tab. Old links such as `settings#triage` open the right tab.
+- **Long lists have their own pages.** The mailbox access log, a webhook's
+  delivery history, and the full lists of API tokens and signed-in browsers
+  each open on a page of their own instead of filling the settings page.
+- **The access logs are easier to scan.** Each entry reads "who did what",
+  with the details on a second line and a short time on the right.
+- **One switch everywhere.** The mailbox settings pages had their own on/off
+  switches in a lighter blue. They now use the app's switch.
+- **Clearer section names.** "Sending & notifications" is now "Undo send &
+  alerts" and "Notifications" is "Push notifications", so the two pages no
+  longer look like the same thing. Other names are shorter: "Appearance",
+  "Auto drafts", "Users", "Cloudflare", "Privacy".
+
+## 1.22.2 - 2026-12-15
+
+### Fixed
+
+- **The Summary card has no extra space above its title.** The gap above the
+  "Summary" line now matches the gap under the last bullet.
+
+## 1.22.1 - 2026-12-14
+
+### Fixed
+
+- **The approval link from an agent opens the message.** When an agent's send
+  waits for approval, the link it gets back from MCP, the API or the CLI is now
+  always a full link. Before, a new deployment could hand back a bare path that
+  nobody could click; it now uses the address the agent connected to until the
+  app's own address is known. The link opens the held message inside its
+  conversation, with Approve and Reject on it, and Edit for a single message.
+- The CLI prints the link on a line of its own, so the terminal makes it
+  clickable, and `cloudmail approval wait` shows it again while the message is
+  still waiting.
+- `list_pending_sends` and `get_pending_send` in MCP return the same link, so an
+  agent checking back later can hand it to you again.
+
+## 1.20.1 - 2026-12-14
+
+### Fixed
+
+- **Letters with a table in them keep their margins.** A reply with a small
+  table pasted into it, or with a hidden tracking image above the quote, was
+  taken for a designed newsletter and shown edge to edge, with the text against
+  the frame. Such messages now keep the reading gutter. Newsletters are shown
+  full width as before.
+
 ## 1.20.0 - 2026-12-14
 
 ### Added
@@ -59,6 +130,7 @@ a change to what a licence covers.
 - The update workflow file changed. Its own token can't update it, so the
   pull request for this release says so: copy the file from the release into
   the branch, or run `npm run update` on your computer after merging.
+
 ## 1.19.4 - 2026-12-14
 
 ### Fixed

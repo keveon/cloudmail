@@ -39,6 +39,151 @@ export function declaresOwnColors(html: string): boolean {
 	return false;
 }
 
+/** One start or end tag, as `scanTags` reads it. */
+interface Tag {
+	close: boolean;
+	/** Lower-cased element name. */
+	name: string;
+	/** Lower-cased attribute names to their raw values; the first of a repeat wins. */
+	attrs: Map<string, string>;
+}
+
+const isAlpha = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isNameChar = (c: number) => isAlpha(c) || (c >= 48 && c <= 57);
+const isSpace = (c: number) => c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+
+/**
+ * The tags of a message body, in document order.
+ *
+ * The layout and surface checks below are questions about tags and their
+ * attributes, and the body is sender-controlled, so they share this one reader
+ * instead of each running its own pattern over the whole document. Two
+ * properties matter:
+ *
+ * - **Linear.** The reader only moves forward: each character is looked at once,
+ *   whatever the markup. A document-wide pattern that restarts at every `<` and
+ *   runs to the next `>` rescans the same text from each start, so a crafted
+ *   body costs the square of its size and freezes the reading pane while the
+ *   message is still collapsed.
+ * - **Quote-aware.** A `>` or `<` inside a quoted attribute value is part of the
+ *   value, as it is to the browser. A pattern that ends a tag at the first `>`
+ *   lost every attribute after `alt="a > b"`, and one that refuses `<` lost the
+ *   whole tag, row breaks included.
+ *
+ * Comments are skipped. A tag that never closes ends the scan, since everything
+ * after it is inside that tag as far as the browser is concerned.
+ */
+function* scanTags(html: string): Generator<Tag> {
+	const n = html.length;
+	let i = 0;
+	while (i < n) {
+		const lt = html.indexOf("<", i);
+		if (lt === -1) return;
+		if (html.startsWith("<!--", lt)) {
+			// `<!-->` and `<!--->` are empty comments that close at once, as the
+			// browser reads them.
+			if (html.startsWith(">", lt + 4)) {
+				i = lt + 5;
+				continue;
+			}
+			if (html.startsWith("->", lt + 4)) {
+				i = lt + 6;
+				continue;
+			}
+			// The browser ends a comment at `-->` or at `--!>`, whichever comes
+			// first. One forward search for `--` finds both.
+			let k = lt + 4;
+			for (;;) {
+				const dashes = html.indexOf("--", k);
+				if (dashes === -1) return;
+				if (html.startsWith(">", dashes + 2)) {
+					i = dashes + 3;
+					break;
+				}
+				if (html.startsWith("!>", dashes + 2)) {
+					i = dashes + 4;
+					break;
+				}
+				k = dashes + 1;
+			}
+			continue;
+		}
+		let j = lt + 1;
+		const close = html.charCodeAt(j) === 47; // "/"
+		if (close) j++;
+		if (!isAlpha(html.charCodeAt(j))) {
+			// Text such as "a < b": not a tag.
+			i = lt + 1;
+			continue;
+		}
+		const nameStart = j;
+		while (j < n && isNameChar(html.charCodeAt(j))) j++;
+		const name = html.slice(nameStart, j).toLowerCase();
+		const attrs = new Map<string, string>();
+		for (;;) {
+			while (j < n && (isSpace(html.charCodeAt(j)) || html.charCodeAt(j) === 47)) j++;
+			if (j >= n) return;
+			if (html.charCodeAt(j) === 62) {
+				// ">"
+				j++;
+				break;
+			}
+			const attrStart = j;
+			while (j < n) {
+				const c = html.charCodeAt(j);
+				if (isSpace(c) || c === 47 || c === 61 || c === 62) break; // / = >
+				j++;
+			}
+			const attrName = html.slice(attrStart, j).toLowerCase();
+			while (j < n && isSpace(html.charCodeAt(j))) j++;
+			let value = "";
+			if (html.charCodeAt(j) === 61) {
+				// "="
+				j++;
+				while (j < n && isSpace(html.charCodeAt(j))) j++;
+				const quote = html.charCodeAt(j);
+				if (quote === 34 || quote === 39) {
+					const end = html.indexOf(html[j], j + 1);
+					if (end === -1) return;
+					value = html.slice(j + 1, end);
+					j = end + 1;
+				} else {
+					const valueStart = j;
+					while (j < n && !isSpace(html.charCodeAt(j)) && html.charCodeAt(j) !== 62) j++;
+					value = html.slice(valueStart, j);
+				}
+			}
+			if (attrName && !attrs.has(attrName)) attrs.set(attrName, value);
+		}
+		i = j;
+		yield { close, name, attrs };
+	}
+}
+
+/** An inline style's declarations, property (lower-cased) to value (lower-cased). */
+function styleProps(style: string | undefined): Map<string, string> {
+	const props = new Map<string, string>();
+	if (!style) return props;
+	for (const declaration of style.split(";")) {
+		const colon = declaration.indexOf(":");
+		if (colon === -1) continue;
+		const prop = declaration.slice(0, colon).trim().toLowerCase();
+		if (prop) props.set(prop, declaration.slice(colon + 1).trim().toLowerCase());
+	}
+	return props;
+}
+
+/**
+ * A length that actually constrains: `600`, `600px`, `100%`, `calc(100% - 32px)`;
+ * not `0`, `0px`, `auto`, `none` or an empty value.
+ */
+function isPositiveLength(value: string | undefined): boolean {
+	if (value === undefined) return false;
+	// CSS math is a sender sizing something, whatever it evaluates to.
+	if (/^(?:calc|min|max|clamp)\(/i.test(value)) return true;
+	return Number.parseFloat(value) > 0;
+}
+
 /**
  * Whether the sender laid the message out themselves.
  *
@@ -47,23 +192,100 @@ export function declaresOwnColors(html: string): boolean {
  * length of a document like that does nothing useful and can force horizontal
  * scrolling, so the measure cap below is withheld from these.
  *
- * A multi-column `<td>` row or an explicit width is the tell. A single-cell table
- * is a wrapper, not a layout, so it does not count.
+ * The tells:
+ *
+ * - A table with a real width (`width="600"`, `width:600px`, `min-width:600px`)
+ *   is being positioned, not merely wrapped.
+ * - A row with two or more cells means columns, but only in a table dressed the
+ *   way layout tables are (an alignment, a background, cell padding or spacing,
+ *   `role="presentation"`, or cells given their own widths), or nested inside
+ *   one: a dressed one-cell wrapper around a bare column table is the commonest
+ *   newsletter skeleton there is.
+ * - A non-image element with a `max-width` is the modern spelling of the same
+ *   intent.
+ *
+ * A multi-column table with none of that is data: it is what Gmail and Apple
+ * Mail produce when someone pastes a table into a reply
+ * (`<table><tr><th>Company</th><th>Period</th>…`). Counting it as layout took
+ * the gutter away from the whole message, so a plain letter with one small table
+ * in it sat flat against the frame edge. A single-cell table is a wrapper, and
+ * stacked one-cell rows are not columns, so neither counts either.
+ *
+ * A bordered table (`border="1"`) is how Google Sheets and Outlook paste a grid,
+ * and both add `cellpadding`, `cellspacing` and cell widths as they do. So on a
+ * bordered table exactly those three are not evidence of layout. The rest still
+ * are: a table width, an alignment, a background, `role="presentation"`, or a
+ * layout table around it.
+ *
+ * `max-width` on an image does not count: `max-width: 100%` is how a picture
+ * keeps itself inside its column, and `max-width: 1px` is how a tracking pixel
+ * (ours included, which senders' clients often leave above the quote) stays
+ * invisible.
+ *
+ * Answered per table, in one pass over `scanTags`. Two document-wide patterns
+ * could not tell whether the dressed table and the multi-cell row were the same
+ * table: a pasted data table plus a one-cell signature table with
+ * `cellpadding="0"` matched as layout.
  */
+/** Attributes that mark a layout table whether or not it is bordered. */
+function dressedAsLayout(attrs: Map<string, string>): boolean {
+	if (attrs.has("align") || attrs.has("bgcolor") || attrs.has("background")) return true;
+	// Only the presentational roles: `role="grid"` or `role="table"` says data.
+	const role = attrs.get("role")?.trim().toLowerCase();
+	return role === "presentation" || role === "none";
+}
+
+interface OpenTable {
+	/** Drawn with borders, as a pasted grid is: its padding and cell widths say nothing. */
+	grid: boolean;
+	/** It, or a table around it, carries the attributes layout tables do. */
+	dressed: boolean;
+	/** Cells seen so far in its current row. */
+	cells: number;
+	/** Some row has two or more cells. */
+	columns: boolean;
+}
+
 export function bringsOwnLayout(html: string): boolean {
-	if (/<table\b/i.test(html)) {
-		// Two or more cells in one row means columns, which means layout.
-		if (/<tr\b[^>]*>(?:\s|<(?!\/tr)[^>]*>)*?<t[dh]\b[\s\S]*?<t[dh]\b/i.test(html)) {
-			return true;
+	const open: OpenTable[] = [];
+	for (const { close, name, attrs } of scanTags(html)) {
+		if (close) {
+			if (name === "table") open.pop();
+			continue;
 		}
-		// An explicitly sized table is being positioned, not merely wrapped.
-		if (/<table\b[^>]*\s(?:width\s*=|style\s*=\s*["'][^"']*width)/i.test(html)) {
-			return true;
+		const style = styleProps(attrs.get("style"));
+		if (name !== "img" && isPositiveLength(style.get("max-width"))) return true;
+		const parent = open[open.length - 1];
+		if (name === "table") {
+			if (hasWidth(attrs, style) || isPositiveLength(style.get("min-width"))) return true;
+			// A bare `border` draws a border too.
+			const border = attrs.get("border")?.trim();
+			const grid = border !== undefined && (border === "" || Number.parseFloat(border) > 0);
+			const dressed =
+				(parent?.dressed ?? false) ||
+				dressedAsLayout(attrs) ||
+				(!grid && (attrs.has("cellpadding") || attrs.has("cellspacing")));
+			open.push({ grid, dressed, cells: 0, columns: false });
+			continue;
+		}
+		if (!parent) continue;
+		if (name === "tr") {
+			parent.cells = 0;
+		} else if (name === "td" || name === "th") {
+			parent.cells += 1;
+			if (parent.cells >= 2) parent.columns = true;
+			// A cell the sender sized dresses its table, except in a bordered grid,
+			// where Outlook gives every pasted cell a width.
+			if (!parent.grid && hasWidth(attrs, style)) parent.dressed = true;
+			if (parent.columns && parent.dressed) return true;
 		}
 	}
-	// A max-width wrapper is the modern spelling of the same intent.
-	if (/style\s*=\s*["'][^"']*max-width\s*:/i.test(html)) return true;
 	return false;
+}
+
+/** Whether a tag sets itself a real width, as an attribute or in its style. */
+function hasWidth(attrs: Map<string, string>, style: Map<string, string>): boolean {
+	return isPositiveLength(attrs.get("width")) || isPositiveLength(style.get("width"));
 }
 
 /**
@@ -98,28 +320,28 @@ const VOID_ELEMENTS = new Set([
  * (`display: none` text for the inbox preview) is conventionally the first thing
  * in a newsletter and is not its canvas either.
  */
-function outerElementAttrs(html: string): string | null {
-	const tags = html.matchAll(/<([a-z][a-z0-9]*)\b([^>]*)>/gi);
-	for (const [, tag, attrs] of tags) {
-		if (VOID_ELEMENTS.has(tag.toLowerCase())) continue;
-		if (/style\s*=\s*(["'])[^"']*display\s*:\s*none[^"']*\1/i.test(attrs)) continue;
+function outerElementAttrs(html: string): Map<string, string> | null {
+	for (const { close, name, attrs } of scanTags(html)) {
+		if (close || VOID_ELEMENTS.has(name)) continue;
+		if (styleProps(attrs.get("style")).get("display")?.startsWith("none")) continue;
 		return attrs;
 	}
 	return null;
 }
 
-/** Whether an attribute string declares a background that actually paints. */
-function declaresBackground(attrs: string): boolean {
+/** Whether an element's attributes declare a background that actually paints. */
+function declaresBackground(attrs: Map<string, string>): boolean {
 	// Legacy presentational attribute, still common in bulk mail.
-	if (/\sbgcolor\s*=/i.test(attrs)) return true;
+	if (attrs.has("bgcolor")) return true;
 
-	const style = attrs.match(/style\s*=\s*(["'])([^"']*)\1/i);
-	if (!style) return false;
-	const value = style[2];
-	if (!/(?:^|;)\s*background(?:-color|-image)?\s*:/i.test(value)) return false;
+	const style = styleProps(attrs.get("style"));
+	const backgrounds = ["background", "background-color", "background-image"]
+		.map((prop) => style.get(prop))
+		.filter((value) => value !== undefined);
+	if (backgrounds.length === 0) return false;
 	// `none` and `transparent` are the absence of a surface, not the presence of
 	// one.
-	return !/(?:^|;)\s*background[^;:]*:\s*(?:none|transparent)\s*(?:;|$)/i.test(value);
+	return !backgrounds.some((value) => value === "none" || value === "transparent");
 }
 
 /**

@@ -6,7 +6,7 @@
  */
 
 import { composerPreloadProps } from "~/components/lazy";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
 	Download,
 	EyeOff,
@@ -83,6 +83,22 @@ const REPLY_BUTTON =
 const REMOTE_IMAGE_SAVE_HINT =
 	"Saved in this browser. Manage the list under Settings → Remote images.";
 
+/**
+ * The part of a body shown open and the quote folded under it. Our own
+ * plain-text drafts render as paragraphs, the way the editor opens them.
+ * `wholeBody` shows the body exactly as stored, with no reformat, signature
+ * hiding or quote folding: a held message is reviewed before it is sent, so
+ * nothing may make it look different from what goes out.
+ */
+export function splitCardBody(
+	body: string | null | undefined,
+	{ ownMail, hideSignatures, wholeBody }: { ownMail: boolean; hideSignatures: boolean; wholeBody: boolean },
+): { visible: string; quoted: string; hasQuote: boolean } {
+	if (wholeBody) return { visible: body ?? "", quoted: "", hasQuote: false };
+	const raw = ownMail ? bodyAsHtml(body) : body;
+	return splitQuotedBody(hideSignatures ? stripSignatureBlocks(raw) : raw);
+}
+
 interface MessageCardProps {
 	email: Email;
 	mailboxId: string;
@@ -111,6 +127,25 @@ interface MessageCardProps {
 		filename: string;
 		mimetype: string;
 	}) => void;
+	/**
+	 * Replaces the per-message action row (Reply, Forward, Download, View
+	 * source) when given. `null` drops the row; leave it undefined for the
+	 * default row. Used by the approval page, where the thread is read-only.
+	 */
+	actions?: ReactNode;
+	/**
+	 * Remote images stay off whatever the saved rules say, and the "Show
+	 * images" bar is hidden. For a held message: looking at it must never load
+	 * anything from the addresses its author chose.
+	 */
+	blockRemoteImages?: boolean;
+	/**
+	 * Shows the whole body as stored: no signature hiding and no folded quote.
+	 * For a held message, where everything in the body is what will be sent.
+	 */
+	wholeBody?: boolean;
+	/** Tallest the body frame may grow before it scrolls inside. See `EmailIframe`. */
+	frameMaxHeight?: number;
 }
 
 export default function MessageCard({
@@ -131,6 +166,10 @@ export default function MessageCard({
 	onViewSource,
 	repliesInActionBar = false,
 	onPreviewAttachment,
+	actions,
+	blockRemoteImages = false,
+	wholeBody = false,
+	frameMaxHeight,
 }: MessageCardProps) {
 	/**
 	 * Remote images shown for this message only, from "Show once".
@@ -162,7 +201,7 @@ export default function MessageCard({
 		[trustedSenders, email.sender],
 	);
 	const trusted = applicableRules.length > 0;
-	const showRemoteImages = trusted || showOnce;
+	const showRemoteImages = !blockRemoteImages && (trusted || showOnce);
 
 	// Saved display preference. Read here rather than passed down: every message
 	// in every thread renders through this component, and threading one flag from
@@ -186,9 +225,11 @@ export default function MessageCard({
 		// last thing above a quote, so stripping it first is what stops the split
 		// from being decided by markup that is about to be removed anyway.
 		// Our own plain-text drafts render as paragraphs, the way the editor opens them.
-		const raw = ownMail ? bodyAsHtml(email.body) : email.body;
-		const source = display.hideSignaturesInChat ? stripSignatureBlocks(raw) : raw;
-		const { visible, quoted, hasQuote } = splitQuotedBody(source);
+		const { visible, quoted, hasQuote } = splitCardBody(email.body, {
+			ownMail,
+			hideSignatures: !!display.hideSignaturesInChat,
+			wholeBody,
+		});
 		const options = {
 			mailboxId,
 			emailId: email.id,
@@ -220,6 +261,7 @@ export default function MessageCard({
 		display.cleanTrackingLinks,
 		email.image_proxy,
 		ownMail,
+		wholeBody,
 	]);
 
 	/**
@@ -439,7 +481,7 @@ export default function MessageCard({
 							  made. Here it stays findable next to the other facts about
 							  the sender, and Settings → Remote images lists every rule.
 							*/}
-							{trusted && prepared.remoteImageCount > 0 && (
+							{trusted && !blockRemoteImages && prepared.remoteImageCount > 0 && (
 								<>
 									<dt className="font-semibold text-text-tertiary">Images</dt>
 									<dd className="flex min-w-0 flex-wrap items-center gap-x-2 text-text-secondary">
@@ -499,7 +541,7 @@ export default function MessageCard({
 					  scoped to this message so a single peek at an unknown sender does
 					  not become a standing permission.
 					*/}
-					{prepared.blockedRemoteCount > 0 && (
+					{prepared.blockedRemoteCount > 0 && !blockRemoteImages && (
 						<div className="@container mb-3 flex flex-wrap items-center gap-2 rounded-[8px] bg-bg-subtle px-3 py-2">
 							<ImageOff size={15} className="shrink-0 text-text-secondary" aria-hidden />
 							<span className="text-[13px] text-text-secondary">
@@ -679,6 +721,7 @@ export default function MessageCard({
 							body={prepared.html}
 							autoSize
 							allowRemoteImages={showRemoteImages}
+							maxHeight={frameMaxHeight}
 						/>
 					</div>
 
@@ -736,6 +779,7 @@ export default function MessageCard({
 					)}
 
 					{/* Per-message actions */}
+					{actions !== undefined ? actions : (
 					<div className="mt-4 flex flex-wrap items-center gap-1.5">
 						{/*
 						  Draft actions are gated on the handlers, not on `isDraft` alone.
@@ -839,6 +883,7 @@ export default function MessageCard({
 							</button>
 						)}
 					</div>
+					)}
 				</div>
 			)}
 		</article>
