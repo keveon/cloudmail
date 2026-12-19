@@ -57,6 +57,13 @@ import * as references from "./references";
 import * as folders from "./folders";
 import * as rateLimit from "./rate-limit";
 import * as rules from "./rules";
+import * as forwardAddresses from "./forward-addresses";
+import * as automationJobs from "./automation-jobs";
+import * as rulesPreview from "./rules-preview";
+import { forwardInboundMessage } from "../lib/forwarding";
+import { FORWARDED_HEADER } from "../../shared/forwarding";
+import type { Rule } from "../../shared/rules";
+import PostalMime from "postal-mime";
 import * as transfer from "./transfer";
 import * as threading from "./threading";
 import * as derived from "./derived";
@@ -75,6 +82,7 @@ import {
 	OUTBOX_GRACE_MS,
 	OUTBOX_LOCKED_RECHECK_MS,
 	OUTBOX_RETRY_KEY,
+	CURSOR_KEY as WEBHOOK_CURSOR_KEY,
 	STREAM_CURSOR_KEY,
 	clearOutbox,
 	expireOutbox,
@@ -83,9 +91,21 @@ import {
 	outboxNextAt,
 	outboxRetryDelayMs,
 	outboxSize,
+	raiseLedgerCursorFloor,
 	validInboundContext,
 	writeOutboxRow,
 } from "./webhook-events";
+import {
+	GATE_SINCE_GRACE_MS,
+	GATE_STALE_MS,
+	gateSupersedes,
+	hooksWantInbound,
+	hooksWantLedger,
+	parseGate,
+	streamOn,
+	wantsInbound,
+	type AutomationGate,
+} from "../../shared/automation-gate";
 import { backgroundLocked } from "../lib/licence";
 import { eventsStub } from "../lib/events";
 import * as approvals from "./approvals";
@@ -94,7 +114,7 @@ import { notifyApproval, notifyFollowups, notifyNewMail } from "../lib/push";
 import { emailApprovalNotice } from "../lib/approval-notice";
 import type { ApprovalStatus } from "../../shared/agent-send-policy";
 import { webhookStub } from "../lib/webhooks";
-import { WEBHOOK_EVENT_TYPES, type WebhookEventType } from "../../shared/webhooks";
+import { WEBHOOK_EVENT_TYPES, replyEventId, type WebhookEventType } from "../../shared/webhooks";
 import {
 	ALLOWED_SORT_COLUMNS,
 	type ListFilterOptions,
@@ -237,10 +257,34 @@ interface AttachmentData {
 	disposition?: string | null;
 }
 
+/** Storage key for the automation gate this mailbox last received. */
+const AUTOMATION_GATE_KEY = "automation:gate";
 /** Storage flag: a retention purge has more batches to run from the alarm. */
 const RETENTION_PENDING_KEY = "retention_pending";
 /** Gap between continuation batches, so a big purge never monopolises the object. */
 const RETENTION_CONTINUE_MS = 5_000;
+
+/**
+ * The rule outcome the inbound handler passes to `createEmail`, validated: it
+ * crosses an RPC boundary, so its shape is checked rather than trusted.
+ */
+function parseRuleWork(raw: unknown): { jobs: { kind: "forward"; target: string; ruleId: string | null }[]; runs: { ruleId: string; actions: string[] }[] } | null {
+	if (!raw || typeof raw !== "object") return null;
+	const r = raw as { jobs?: unknown; runs?: unknown };
+	const jobs = (Array.isArray(r.jobs) ? r.jobs : [])
+		.filter(
+			(j): j is { kind: "forward"; target: string; ruleId?: unknown } =>
+				!!j && typeof j === "object" && (j as { kind?: unknown }).kind === "forward" && typeof (j as { target?: unknown }).target === "string",
+		)
+		.slice(0, 5)
+		.map((j) => ({ kind: "forward" as const, target: j.target.trim().toLowerCase().slice(0, 254), ruleId: typeof j.ruleId === "string" ? j.ruleId : null }));
+	const runs = (Array.isArray(r.runs) ? r.runs : [])
+		.filter((x): x is { ruleId: string; actions?: unknown } => !!x && typeof x === "object" && typeof (x as { ruleId?: unknown }).ruleId === "string")
+		.slice(0, 100)
+		.map((x) => ({ ruleId: x.ruleId, actions: Array.isArray(x.actions) ? x.actions.map(String).slice(0, 20) : [] }));
+	if (jobs.length === 0 && runs.length === 0) return null;
+	return { jobs, runs };
+}
 
 export class MailboxDO extends DurableObject<Env> {
 	declare __DURABLE_OBJECT_BRAND: never;
@@ -347,6 +391,62 @@ export class MailboxDO extends DurableObject<Env> {
 	/** Inbound messages whose events the next flush sends without waiting out the grace period. */
 	private outboxForced = new Set<string>();
 
+	// ── Automation gate ────────────────────────────────────────────
+	//
+	// Whether anything listens to this mailbox's events (a webhook endpoint,
+	// the realtime stream): see ../../shared/automation-gate.ts. Pushed by the
+	// webhook object. Unknown (null) means "behave as before the gate existed":
+	// send everything, and ask for the gate in the background.
+
+	/** undefined: not read from storage yet; null: no gate received. */
+	#gateState: { gate: AutomationGate; checkedAt: number } | null | undefined = undefined;
+	#gatePulledAt = 0;
+
+	async #automationGate(): Promise<AutomationGate | null> {
+		if (this.#gateState === undefined) {
+			const raw = await this.ctx.storage.get<{ gate?: unknown; checkedAt?: unknown }>(AUTOMATION_GATE_KEY);
+			if (this.#gateState === undefined) {
+				const gate = parseGate(raw?.gate);
+				const checkedAt = typeof raw?.checkedAt === "number" ? raw.checkedAt : 0;
+				this.#gateState = gate ? { gate, checkedAt } : null;
+			}
+		}
+		return this.#gateState?.gate ?? null;
+	}
+
+	/** Ask the webhook object for the gate when there is none, or it is a day old. At most once a minute. */
+	#maybePullGate(now: number): void {
+		const state = this.#gateState;
+		if (state && now - state.checkedAt < GATE_STALE_MS) return;
+		if (now - this.#gatePulledAt < 60_000) return;
+		const stub = webhookStub(this.env);
+		if (!stub) return;
+		this.#gatePulledAt = now;
+		this.ctx.waitUntil(
+			stub
+				.getGate()
+				.then((gate) => this.applyAutomationGate(gate))
+				.catch((e) => console.error("automation gate: pull failed:", (e as Error).message)),
+		);
+	}
+
+	/**
+	 * Take a gate from the webhook object. A gate that lets something through
+	 * also releases the events that waited while it was shut.
+	 */
+	async applyAutomationGate(raw: unknown): Promise<{ applied: boolean; epoch: number | null }> {
+		const next = parseGate(raw);
+		if (!next) return { applied: false, epoch: null };
+		const current = await this.#automationGate();
+		if (!gateSupersedes(current, next)) return { applied: false, epoch: current?.epoch ?? null };
+		const state = { gate: next, checkedAt: Date.now() };
+		this.#gateState = state;
+		await this.ctx.storage.put(AUTOMATION_GATE_KEY, state);
+		const now = Date.now();
+		if (wantsInbound(next, now) || hooksWantLedger(next)) this.queueWebhookFlush();
+		return { applied: true, epoch: next.epoch };
+	}
+
 	/** This mailbox's address, from `ctx.id.name` where the runtime provides it. */
 	private mailboxAddress(): string | null {
 		const name = (this.ctx.id as { name?: string }).name;
@@ -390,20 +490,40 @@ export class MailboxDO extends DurableObject<Env> {
 					this.webhookFlushAgain = false;
 					const forced = [...this.outboxForced];
 					this.outboxForced.clear();
-					if (!(await this.#flushInboundOutbox(stub, stream, forced))) failed = true;
-					if (stub) {
-						await flushLedgerToWebhooks(this.ctx, this.mailboxAddress(), stub, (address) =>
-							this.wantedWebhookTypes(address),
-						).catch((e) => {
-							failed = true;
-							console.error("webhook flush failed:", (e as Error).message);
-						});
+					// Only the consumers the gate lets through are called. A shut gate
+					// costs no request: inbound rows wait (for a late push, or expire
+					// after three days) and the ledger cursors stay where they are.
+					const gate = await this.#automationGate();
+					const now = Date.now();
+					this.#maybePullGate(now);
+					const hooksIn = stub && (!gate || hooksWantInbound(gate)) ? stub : null;
+					const hooksLedger = stub && (!gate || hooksWantLedger(gate)) ? stub : null;
+					const streamIn = stream && (!gate || streamOn(gate, now)) ? stream : null;
+					if (hooksIn || streamIn) {
+						const notBefore = gate && gate.inboundSince > 0 ? gate.inboundSince - GATE_SINCE_GRACE_MS : 0;
+						const streamNotBefore = gate && gate.streamSince > 0 ? gate.streamSince - GATE_SINCE_GRACE_MS : 0;
+						if (!(await this.#flushInboundOutbox(hooksIn, streamIn, forced, notBefore, streamNotBefore))) failed = true;
 					}
-					if (stream) {
+					if (hooksLedger) {
+						await raiseLedgerCursorFloor(this.ctx, WEBHOOK_CURSOR_KEY, gate ? gate.webhookLedgerSince - GATE_SINCE_GRACE_MS : 0)
+							.then(() =>
+								flushLedgerToWebhooks(this.ctx, this.mailboxAddress(), hooksLedger, (address) =>
+									this.wantedWebhookTypes(address),
+								),
+							)
+							.catch((e) => {
+								failed = true;
+								console.error("webhook flush failed:", (e as Error).message);
+							});
+					}
+					if (streamIn) {
+						await raiseLedgerCursorFloor(this.ctx, STREAM_CURSOR_KEY, gate ? gate.streamSince - GATE_SINCE_GRACE_MS : 0).catch(
+							(e) => console.error("event stream cursor floor failed:", (e as Error).message),
+						);
 						await flushLedgerToWebhooks(
 							this.ctx,
 							this.mailboxAddress(),
-							{ wantedTypes: async () => [...WEBHOOK_EVENT_TYPES], enqueue: async (events) => ({ queued: (await stream.publish(events)).published }) },
+							{ wantedTypes: async () => [...WEBHOOK_EVENT_TYPES], enqueue: async (events) => ({ queued: (await streamIn.publish(events)).published }) },
 							async () => [...WEBHOOK_EVENT_TYPES],
 							STREAM_CURSOR_KEY,
 						).catch((e) => {
@@ -438,6 +558,8 @@ export class MailboxDO extends DurableObject<Env> {
 		stub: ReturnType<typeof webhookStub>,
 		stream: ReturnType<typeof eventsStub>,
 		forced: string[],
+		notBefore = 0,
+		streamNotBefore = 0,
 	): Promise<boolean> {
 		if (outboxSize(this.ctx) === 0) return true;
 		if (await backgroundLocked(this.env)) {
@@ -448,7 +570,7 @@ export class MailboxDO extends DurableObject<Env> {
 			await flushOutbox(
 				this.ctx,
 				{ hooks: stub, stream },
-				{ readyBefore: Date.now() - OUTBOX_GRACE_MS, emailIds: forced },
+				{ readyBefore: Date.now() - OUTBOX_GRACE_MS, emailIds: forced, notBefore, streamNotBefore },
 			);
 		} catch (e) {
 			console.error("message.received hand-off failed:", (e as Error).message);
@@ -2965,6 +3087,167 @@ export class MailboxDO extends DurableObject<Env> {
 		return rules.reorderRules(this.ctx, ids);
 	}
 
+	/** Run a rule, saved or not, over the newest stored messages. Changes nothing. */
+	async previewRule(rule: Rule, limit?: number) {
+		return rulesPreview.previewRule(this.ctx, rule, this.mailboxAddress(), limit);
+	}
+
+	/** Why a saved rule does or does not match one stored message. Null when either is missing. */
+	async testRule(ruleId: string, emailId: string) {
+		const rule = rules.getRule(this.ctx, ruleId);
+		if (!rule) return null;
+		const result = rulesPreview.testRule(this.ctx, rule, emailId, this.mailboxAddress());
+		return result ? { rule_id: rule.id, email_id: emailId, ...result } : null;
+	}
+
+	async listRuleRuns(ruleId: string, limit?: number) {
+		return rules.getRule(this.ctx, ruleId) ? rules.listRuleRuns(this.ctx, ruleId, limit) : null;
+	}
+
+	/** Whether a message about to be stored replies to mail this mailbox sent, from its own threading headers. */
+	#repliesToSent(email: { in_reply_to?: string | null; email_references?: string | null }): boolean {
+		const candidates: string[] = [];
+		if (email.in_reply_to) candidates.push(email.in_reply_to);
+		if (email.email_references) {
+			try {
+				const parsed = JSON.parse(email.email_references);
+				if (Array.isArray(parsed)) candidates.push(...parsed.map(String));
+			} catch {
+				// An older row keeps the header as written: whitespace-separated ids.
+				candidates.push(...email.email_references.split(/\s+/).filter(Boolean));
+			}
+		}
+		return candidates.length > 0 && rulesPreview.isReplyToSent(this.ctx, candidates);
+	}
+
+	/** Whether a message with these ancestor Message-IDs replies to mail this mailbox sent. */
+	async isReplyToSent(candidates: string[]): Promise<boolean> {
+		if (!Array.isArray(candidates)) return false;
+		return rulesPreview.isReplyToSent(this.ctx, candidates.filter((c) => typeof c === "string"));
+	}
+
+	// ── Forward addresses (./forward-addresses.ts) ──────────────────
+
+	async listForwardAddresses() {
+		return forwardAddresses.listForwardAddresses(this.ctx);
+	}
+
+	async isForwardVerified(address: string) {
+		return forwardAddresses.isForwardVerified(this.ctx, address);
+	}
+
+	/** Throws ForwardAddressError (`code`: invalid_address, too_many). */
+	async requestForwardAddress(address: string, requestedBy: string | null) {
+		return forwardAddresses.requestForwardAddress(this.ctx, address, requestedBy, Date.now());
+	}
+
+	async forwardAddressForToken(token: string) {
+		return forwardAddresses.forwardAddressForToken(this.ctx, token, Date.now());
+	}
+
+	async confirmForwardAddress(token: string) {
+		return forwardAddresses.confirmForwardAddress(this.ctx, token, Date.now());
+	}
+
+	async removeForwardAddress(address: string) {
+		return forwardAddresses.removeForwardAddress(this.ctx, address);
+	}
+
+	/**
+	 * The forward in mailbox settings, checked: keeps an address that was set
+	 * before addresses were confirmed (once; `grandfathered` names it so the
+	 * caller sends the one-time notice), then says whether it is confirmed.
+	 */
+	async checkSettingsForward(address: string | null): Promise<{ verified: boolean; grandfathered: string | null }> {
+		const grandfathered = await forwardAddresses.grandfatherForward(this.ctx, address, Date.now());
+		return { verified: address ? forwardAddresses.isForwardVerified(this.ctx, address) : false, grandfathered };
+	}
+
+	// ── Rule jobs (./automation-jobs.ts) ────────────────────────────
+
+	#jobsRunning: Promise<void> | null = null;
+	#jobsAgain = false;
+
+	/** Run due rule jobs in the background; arms the alarm for the rest. Never throws. */
+	queueAutomationJobs(): void {
+		if (this.#jobsRunning) {
+			this.#jobsAgain = true;
+			return;
+		}
+		const run = async () => {
+			try {
+				do {
+					this.#jobsAgain = false;
+					await this.#runDueJobs();
+				} while (this.#jobsAgain);
+			} catch (e) {
+				console.error("rule jobs failed:", (e as Error).message);
+			} finally {
+				this.#jobsRunning = null;
+			}
+		};
+		this.#jobsRunning = run();
+		this.ctx.waitUntil(this.#jobsRunning);
+	}
+
+	async #runDueJobs(): Promise<void> {
+		const now = Date.now();
+		automationJobs.pruneJobs(this.ctx, now);
+		if (await backgroundLocked(this.env)) {
+			// Waits with the message, as the webhook outbox does.
+			if (automationJobs.nextJobAt(this.ctx) !== null) await summaries.armAlarmAt(this.ctx, now + OUTBOX_LOCKED_RECHECK_MS);
+			return;
+		}
+		const due = automationJobs.claimDueJobs(this.ctx, now);
+		for (const job of due) {
+			let result: { outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null };
+			try {
+				result = await this.#runForwardJob(job);
+			} catch (e) {
+				result = { outcome: "retry", error: (e as Error).message };
+			}
+			const status = automationJobs.finishJob(this.ctx, job, result, Date.now());
+			if (status !== "done") console.log(`rule job ${job.id}: ${status}${result.error ? ` (${result.error})` : ""}`);
+		}
+		const next = automationJobs.nextJobAt(this.ctx);
+		if (next !== null) await summaries.armAlarmAt(this.ctx, Math.max(next, Date.now() + 1000));
+	}
+
+	/** One forward a rule decided on. Checked again here: the address may have been removed since. */
+	async #runForwardJob(job: automationJobs.AutomationJob): Promise<{ outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null }> {
+		const mailbox = this.mailboxAddress();
+		if (!mailbox) return { outcome: "failed", error: "mailbox address unknown" };
+		if (!forwardAddresses.isForwardVerified(this.ctx, job.target)) {
+			return { outcome: "skipped", error: "forward address not confirmed" };
+		}
+		const row = this.ctx.storage.sql
+			.exec(`SELECT recipient, cc, folder_id FROM emails WHERE id = ?`, job.emailId)
+			.toArray()[0] as { recipient: string | null; cc: string | null; folder_id: string } | undefined;
+		if (!row) return { outcome: "skipped", error: "message deleted" };
+		if (row.folder_id === Folders.SPAM || row.folder_id === Folders.TRASH) {
+			return { outcome: "skipped", error: `message is in ${row.folder_id}` };
+		}
+		const raw = await this.env.BUCKET.get(rawMessageKey(job.emailId));
+		if (!raw) return { outcome: "retry", error: "original message not found" };
+		const parsed = await new PostalMime().parse(await raw.arrayBuffer());
+		if ((parsed.headers ?? []).some((h) => (h.key ?? "").toLowerCase() === FORWARDED_HEADER.toLowerCase())) {
+			return { outcome: "skipped", error: "already forwarded once" };
+		}
+		const settings = await readMailboxSettings(this.env, mailbox);
+		const split = (v: string | null) => (v ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+		await forwardInboundMessage({
+			binding: this.env,
+			env: this.env,
+			mailboxId: mailbox,
+			mailboxName: settings.fromName || null,
+			target: job.target,
+			parsed,
+			to: split(row.recipient),
+			cc: split(row.cc),
+		});
+		return { outcome: "done" };
+	}
+
 	/**
 	 * Apply the label side of a rule outcome.
 	 *
@@ -3095,6 +3378,16 @@ export class MailboxDO extends DurableObject<Env> {
 	 * went out inside the cooldown window. Claim and record are one call so two
 	 * messages arriving together cannot both decide they are first.
 	 */
+	/** One template reply per sender per rule per day; see ./rules.ts. */
+	async claimRuleReply(ruleId: string, recipient: string) {
+		return rules.claimRuleReply(this.ctx, ruleId, recipient);
+	}
+
+	/** Give a claim back when the send was refused outright, so a later message can still get the reply. */
+	async releaseRuleReply(ruleId: string, recipient: string) {
+		rules.releaseRuleReply(this.ctx, ruleId, recipient);
+	}
+
 	async claimAutoReply(recipient: string) {
 		return rules.claimAutoReply(this.ctx, recipient);
 	}
@@ -3350,6 +3643,10 @@ export class MailboxDO extends DurableObject<Env> {
 		// next retry must be armed before it returns. The flush never throws.
 		this.queueWebhookFlush();
 		if (this.webhookFlushRunning) await this.webhookFlushRunning;
+
+		// Rule forwards that failed or were not reached; same reasoning.
+		this.queueAutomationJobs();
+		if (this.#jobsRunning) await this.#jobsRunning;
 
 		/**
 		 * Mail import: one bounded step (about 20 s or 250 messages), last so
@@ -3885,6 +4182,7 @@ export class MailboxDO extends DurableObject<Env> {
 		email: EmailData,
 		attachments: AttachmentData[],
 		inbound?: unknown,
+		automation?: unknown,
 	) {
 		// Resolve folder name or ID to the actual folder ID.
 		const folderRow = this.db
@@ -3911,6 +4209,14 @@ export class MailboxDO extends DurableObject<Env> {
 		// Nothing to record when neither webhooks nor the event stream is bound.
 		const inboundEvent = parsedInbound && (webhookStub(this.env) || eventsStub(this.env)) ? parsedInbound : null;
 		const storedAt = Date.now();
+		// The event is always recorded with the message, so a gate pushed late
+		// releases it rather than losing it. It is only sent on, now and by the
+		// backstop alarm, when something listens. See ../../shared/automation-gate.ts.
+		const gate = inboundEvent ? await this.#automationGate() : null;
+		const eventPending = !!inboundEvent && (gate === null || wantsInbound(gate, storedAt));
+		// What the inbound handler's rules decided: forwards to run after the
+		// insert, and which rules matched. Only for mail that arrived.
+		const ruleWork = inbound !== undefined && !isSent ? parseRuleWork(automation) : null;
 
 		this.ctx.storage.transactionSync(() => {
 			// Sent emails are always read — the sender obviously knows what they wrote.
@@ -3957,11 +4263,28 @@ export class MailboxDO extends DurableObject<Env> {
 				// This object's own address is authoritative over what the caller said.
 				const mailbox = this.mailboxAddress() ?? inboundEvent.mailbox;
 				writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox }, storedAt);
+				// `message.reply_received` too, when it replies to mail this mailbox
+				// sent. Recorded like the received event whatever the gate says, so
+				// a consumer added later still gets it; only messages with
+				// threading headers pay the one local lookup.
+				if (this.#repliesToSent(email)) {
+					writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox, eventId: replyEventId(inboundEvent.eventId) }, storedAt);
+				}
+				// Nothing listens, so no flush will expire the waiting rows: do it here.
+				if (!eventPending) expireOutbox(this.ctx, storedAt);
+			}
+
+			if (ruleWork) {
+				automationJobs.writeJobs(this.ctx, email.id, ruleWork.jobs, storedAt);
+				rules.recordRuleRuns(this.ctx, ruleWork.runs, { id: email.id, subject: email.subject ?? null, sender: email.sender ?? null }, storedAt);
 			}
 		});
 
+		if (ruleWork && ruleWork.jobs.length > 0) this.queueAutomationJobs();
+
 		// The backstop: forwards the event if the handler never asks for it.
-		if (inboundEvent) await summaries.armAlarmAt(this.ctx, storedAt + OUTBOX_BACKSTOP_MS);
+		if (eventPending) await summaries.armAlarmAt(this.ctx, storedAt + OUTBOX_BACKSTOP_MS);
+		if (inboundEvent) this.#maybePullGate(storedAt);
 
 		// An inbound reply cancels a follow-up reminder in its thread; replying
 		// again yourself restarts it. Never throws. See ./followups.ts.
@@ -3984,6 +4307,10 @@ export class MailboxDO extends DurableObject<Env> {
 		}
 		// New mail: wake the mail apps waiting on it (./eas.ts).
 		this.#easSignal();
+		// Whether the inbound handler should ask for the event to be sent now
+		// (`forwardInboundEvent`). False when nothing listens, which spares it
+		// that request.
+		return { eventPending };
 	}
 
 	// ── Semantic search (./semantic.ts) ────────────────────────────

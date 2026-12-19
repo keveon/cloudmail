@@ -8,7 +8,8 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Rule, RuleAction, RuleCondition } from "shared/rules";
+import type { Rule, RuleAction, RuleCondition, RuleTrigger } from "shared/rules";
+import type { RuleRun } from "~/types";
 import api from "~/services/api";
 import { queryKeys } from "./keys";
 
@@ -19,6 +20,10 @@ export interface RuleInput {
 	conditions: RuleCondition[];
 	actions: RuleAction[];
 	stop_processing?: boolean;
+	/** What starts the rule; absent means `received`. */
+	trigger?: RuleTrigger;
+	/** If any of these matches, the rule is skipped. An empty list clears them. */
+	unless?: RuleCondition[];
 }
 
 export function useRules(mailboxId: string | undefined) {
@@ -80,6 +85,39 @@ export function useReorderRules() {
 		mutationFn: ({ mailboxId, ids }: { mailboxId: string; ids: string[] }) =>
 			api.reorderRules(mailboxId, ids),
 		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
+	});
+}
+
+/**
+ * Try an unsaved rule on the newest stored mail. A mutation, not a query: it
+ * runs when asked, and its answer is about a rule that exists only in the form.
+ */
+export function useRulePreview() {
+	return useMutation({
+		mutationFn: ({
+			mailboxId,
+			rule,
+		}: {
+			mailboxId: string;
+			rule: Omit<RuleInput, "name" | "enabled" | "stop_processing">;
+		}) => api.previewRule(mailboxId, rule),
+	});
+}
+
+/** What a saved rule matched lately. Only fetched while its list is open. */
+export function useRuleRuns(mailboxId: string, ruleId: string | null) {
+	return useQuery<RuleRun[]>({
+		queryKey: ruleId ? queryKeys.rules.runs(mailboxId, ruleId) : ["rules", mailboxId, "runs", "_disabled"],
+		queryFn: ({ signal }) => api.listRuleRuns(mailboxId, ruleId!, { signal }),
+		enabled: !!ruleId,
+	});
+}
+
+/** Why a saved rule does or does not match one stored message. Changes nothing. */
+export function useTestRule() {
+	return useMutation({
+		mutationFn: ({ mailboxId, ruleId, emailId }: { mailboxId: string; ruleId: string; emailId: string }) =>
+			api.testRule(mailboxId, ruleId, emailId),
 	});
 }
 

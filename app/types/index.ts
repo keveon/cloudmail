@@ -351,3 +351,73 @@ export interface BlockedSender {
 	reason: string | null;
 	created_at: string;
 }
+
+/** One stored message an unsaved rule would match (`POST /rules/preview`). */
+export interface RulePreviewMatch {
+	emailId: string;
+	subject: string;
+	sender: string;
+	date: string | null;
+	/** What the rule would do to it. */
+	outcome?: {
+		folder?: string;
+		labelIds: string[];
+		markRead: boolean;
+		star: boolean;
+		priority?: "high" | "low";
+		muteThread: boolean;
+		skipAutoDraft?: boolean;
+		jobs: { type: "forward" | "copy_to_mailbox"; target: string; ruleId: string }[];
+	};
+}
+
+/** What `POST /rules/preview` answers: matches among the newest `scanned` messages. */
+export interface RulePreview {
+	scanned: number;
+	matches: RulePreviewMatch[];
+}
+
+/**
+ * A forward address just added, or named by a settings save: whether it still
+ * has to confirm, and why the confirmation email could not be sent if it failed.
+ */
+export interface ForwardAddressRequest {
+	address: string;
+	status: "pending" | "verified";
+	confirmation_error?: string;
+}
+
+/** One message a saved rule matched (`GET /rules/{id}/runs`), newest first. */
+export interface RuleRun {
+	ruleId: string;
+	emailId: string;
+	subject: string | null;
+	sender: string | null;
+	/** What the rule did: action types, `forward:<address>` / `copy_to_mailbox:<mailbox>` for jobs. */
+	actions: string[];
+	at: string;
+}
+
+/** Why a saved rule does or does not match one stored message (`POST /rules/{id}/test`). */
+export interface RuleTest {
+	rule_id: string;
+	email_id: string;
+	matched: boolean;
+	enabled: boolean;
+	trigger: import("shared/rules").RuleTrigger;
+	match_type: "all" | "any";
+	triggerMatched: boolean;
+	conditions: { condition: import("shared/rules").RuleCondition; matched: boolean }[];
+	unless: { condition: import("shared/rules").RuleCondition; matched: boolean }[];
+	/** What the rule would do to the message; null when it does not match. */
+	outcome: {
+		folder?: string;
+		labelIds: string[];
+		markRead: boolean;
+		star: boolean;
+		priority?: "high" | "low";
+		muteThread: boolean;
+		skipAutoDraft: boolean;
+		jobs: { type: "forward" | "copy_to_mailbox"; target: string; ruleId: string }[];
+	} | null;
+}

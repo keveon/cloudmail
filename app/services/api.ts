@@ -11,12 +11,17 @@ import type {
 	Folder,
 	Label,
 	Mailbox,
+	ForwardAddressRequest,
+	RulePreview,
+	RuleRun,
+	RuleTest,
 	ScheduledSend,
 	SentAnalyticsResponse,
 	Signature,
 } from "~/types";
 import type { GroupedPerson } from "../../shared/people";
-import type { Rule } from "../../shared/rules";
+import type { Rule, RuleAction, RuleCondition, RuleTrigger } from "../../shared/rules";
+import type { ForwardAddress } from "../../shared/forward-addresses";
 import type { FollowupView } from "../../shared/followups";
 import type {
 	CalendarInfo,
@@ -1038,7 +1043,29 @@ const api = {
 	 * turn a typo into a 400 at runtime instead of an error at the call site.
 	 */
 	updateMailbox: (mailboxId: string, settings: MailboxSettingsPatch) =>
-		put<Mailbox>(`/api/v1/mailboxes/${mailboxId}`, { settings }),
+		// `forwarding_address` is set when the save named a forwarding address
+		// that still has to confirm from its own inbox.
+		put<Mailbox & { forwarding_address?: ForwardAddressRequest }>(
+			`/api/v1/mailboxes/${mailboxId}`,
+			{ settings },
+		),
+
+	// Forward addresses: where this mailbox may forward mail. Each one confirms
+	// from its own inbox first; POST answers 202 while it waits.
+	listForwardAddresses: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
+		get<ForwardAddress[]>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/forward-addresses`,
+			{ signal: opts?.signal },
+		),
+	addForwardAddress: (mailboxId: string, address: string) =>
+		post<ForwardAddressRequest>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/forward-addresses`,
+			{ address },
+		),
+	removeForwardAddress: (mailboxId: string, address: string) =>
+		del<void>(
+			`/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/forward-addresses/${encodeURIComponent(address)}`,
+		),
 	deleteMailbox: (mailboxId: string) =>
 		del<void>(`/api/v1/mailboxes/${mailboxId}`),
 
@@ -1565,6 +1592,30 @@ const api = {
 		post<{ updated: number }>(`/api/v1/mailboxes/${mailboxId}/rules/reorder`, {
 			ids,
 		}),
+	/** Try an unsaved rule on the newest stored mail. Nothing is changed or sent. */
+	previewRule: (
+		mailboxId: string,
+		rule: {
+			match_type?: "all" | "any";
+			conditions: RuleCondition[];
+			actions?: RuleAction[];
+			trigger?: RuleTrigger;
+			unless?: RuleCondition[];
+			limit?: number;
+		},
+	) => post<RulePreview>(`/api/v1/mailboxes/${mailboxId}/rules/preview`, rule),
+	/** The messages a saved rule matched lately, newest first. */
+	listRuleRuns: (mailboxId: string, ruleId: string, opts?: { signal?: AbortSignal }) =>
+		get<RuleRun[]>(
+			`/api/v1/mailboxes/${mailboxId}/rules/${encodeURIComponent(ruleId)}/runs`,
+			{ signal: opts?.signal },
+		),
+	/** Why a saved rule does, or does not, match one stored message. */
+	testRule: (mailboxId: string, ruleId: string, emailId: string) =>
+		post<RuleTest>(
+			`/api/v1/mailboxes/${mailboxId}/rules/${encodeURIComponent(ruleId)}/test`,
+			{ email_id: emailId },
+		),
 
 	// Muted conversations
 	listMutedThreads: (mailboxId: string) =>

@@ -120,6 +120,10 @@ type Writer struct {
 	fence    bool
 	outIsTTY bool
 	quiet    bool
+
+	// selectChecked records that --select has been compared with the data, so
+	// a command that renders twice warns once.
+	selectChecked bool
 }
 
 // Options configures a Writer.
@@ -387,6 +391,12 @@ func (w *Writer) rowsOf(r Result) ([]map[string]any, bool, error) {
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, false, nil // not an array of objects
 	}
+	var shown []Column
+	if w.format != NDJSON {
+		// Only the tabular formats render declared columns; NDJSON prints rows.
+		shown = r.Columns
+	}
+	w.checkSelected(rows, shown...)
 	if w.limit > 0 && len(rows) > w.limit {
 		w.noteTruncation(w.limit, len(rows))
 		rows = rows[:w.limit]
@@ -403,6 +413,7 @@ func (w *Writer) project(data any) (any, error) {
 
 	var rows []map[string]any
 	if err := json.Unmarshal(raw, &rows); err == nil {
+		w.checkSelected(rows)
 		if w.limit > 0 && len(rows) > w.limit {
 			w.noteTruncation(w.limit, len(rows))
 			rows = rows[:w.limit]
@@ -428,7 +439,31 @@ func (w *Writer) project(data any) (any, error) {
 		// the selected names must refer to the rows inside, so project those and
 		// keep the envelope.
 		if len(w.selected) > 0 && selectsAnyKeyOf(obj, w.selected) {
+			w.checkSelected([]map[string]any{obj})
 			return w.projectRow(obj), nil
+		}
+		var inner []map[string]any
+		envelope := false
+		for _, v := range obj {
+			if nested, ok := v.([]any); ok {
+				envelope = true
+				for _, item := range nested {
+					if m, ok := item.(map[string]any); ok {
+						inner = append(inner, m)
+					}
+				}
+			}
+		}
+		// A list envelope ({emails: [...], totalCount}) or a record that holds
+		// lists (a message and its attachments): the shape alone cannot tell
+		// them apart, so a name counts as known if the object or any of its
+		// rows has it. An envelope whose lists are empty says nothing either way.
+		if len(inner) > 0 {
+			w.checkSelected(append([]map[string]any{obj}, inner...))
+		} else if !envelope {
+			// A record that has none of the selected fields: it comes back whole,
+			// so say why rather than let the caller think the names were honoured.
+			w.checkSelected([]map[string]any{obj})
 		}
 		for k, v := range obj {
 			nested, ok := v.([]any)
@@ -452,6 +487,48 @@ func (w *Writer) project(data any) (any, error) {
 		return obj, nil
 	}
 	return data, nil
+}
+
+// checkSelected warns, once, about --select names that no row has.
+//
+// Unknown names are dropped rather than refused (see projectRow), which is right
+// for mixed results but silent about typos: `--select id,to` on a listing whose
+// field is `recipient` quietly returns ids only, and a caller matching on the
+// missing field concludes there is nothing there. Naming the fields that do
+// exist turns that into a one-step correction. Only names absent from every row
+// are reported, so a field some rows lack stays quiet.
+func (w *Writer) checkSelected(rows []map[string]any, known ...Column) {
+	if w.selectChecked || len(w.selected) == 0 || len(rows) == 0 {
+		return
+	}
+	w.selectChecked = true
+	present := map[string]bool{}
+	// A declared column counts as present: its Value may compute it from
+	// other fields, so the rows need not carry it under that name.
+	for _, c := range known {
+		present[c.Field] = true
+	}
+	for _, row := range rows {
+		for k := range row {
+			present[k] = true
+		}
+	}
+	var missing []string
+	for _, f := range w.selected {
+		if !present[f] {
+			missing = append(missing, strconv.Quote(f))
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	fields := make([]string, 0, len(present))
+	for k := range present {
+		fields = append(fields, k)
+	}
+	sort.Strings(fields)
+	w.Warn("--select: no result has %s; fields here: %s",
+		strings.Join(missing, ", "), strings.Join(fields, ", "))
 }
 
 // selectsAnyKeyOf reports whether any selected field names a key of this object.
