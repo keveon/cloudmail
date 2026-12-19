@@ -24,6 +24,175 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.28.0 - 2026-12-19
+
+### Added
+
+- **Acknowledge new conversations with a template.** A rule can answer the
+  sender with a saved template, such as "We got your message". It only answers
+  new conversations, never automated mail, lists or senders that fail
+  authentication, and at most once per sender per rule per day.
+- **Choose who gets your out-of-office reply.** Everyone, only people you
+  have written to, or only people at your own domain. You can also set a
+  different message for people at your own domain.
+- **A webhook event for replies.** `message.reply_received` fires when a
+  reply to mail the mailbox sent arrives, as well as `message.received`.
+- `cloudmail autoreply show|on|off` switches the out-of-office reply on for a
+  period from the command line.
+
+### Fixed
+
+- **"Known senders only" now works.** The out-of-office setting was saved but
+  not applied.
+- **Out-of-office replies follow the email standards more closely.** They go
+  to the sender's envelope address, and are never sent to mail systems, list
+  managers, no-reply addresses, copies where you were only Bcc'd, or a bulk
+  sender's bounce address.
+- Webhooks for deployment-wide events (budget, deliverability) no longer make
+  every mailbox read its delivery log.
+
+## 1.27.0 - 2026-12-19
+
+### Added
+
+- **Rules can check much more.** Besides sender, recipients, subject, body
+  and attachments, a rule can now look at the sender's domain and name, the
+  address the mail was sent to (an alias or a group), any header, mailing
+  list mail, automated mail, attachment names and types, size, whether the
+  sender passed authentication, spam, and whether you have written to the
+  sender before. Text can be matched with `*` and `?` wildcards.
+- **"Unless" and reply rules.** A rule can have conditions that skip it
+  ("unless it is a mailing list"), and can run only when someone replies to
+  mail you sent.
+- **Rules can forward and copy.** A rule can forward a message to a confirmed
+  forward address, or put a copy in another mailbox you can read. A forward
+  is recorded together with the message and is retried if sending fails. It is
+  never sent for spam, binned mail, mail that failed authentication, or mail
+  that was forwarded once already.
+- **Try a rule before you save it.** Preview shows which of your 50 most
+  recent messages a rule would match and what it would do, without changing
+  anything. You can also see why a rule did or didn't match a message, and
+  which messages it matched lately.
+- All of this works from the API, `cloudmail rule preview|test|runs`,
+  `cloudmail forward-address list|add|remove`, both SDKs and the MCP tools
+  `preview_rule`, `test_rule`, `list_rule_runs` and `*_forward_address`.
+
+### Changed
+
+- **Forward addresses must confirm.** Mail is forwarded only to an address
+  that confirmed with a link sent to it. The mailbox's people are told when
+  an address is added and when it confirms. Forwarding that was set up before
+  this release keeps working as it did, with no email about it. An API token
+  needs the new `forwarding:manage` scope to add a forward address.
+
+### After you deploy
+
+- Only if you sign in with Cloudflare Access and add new forward addresses:
+  add a Bypass application for `/forward-confirm`, as for `/u` and `/img`.
+  See docs/reference.md.
+
+## 1.26.2 - 2026-12-19
+
+### Fixed
+
+- **AI works again on Workers AI.** Cloudflare retired the models cloudmail
+  used by default on 2026-11-20, so every call to them failed. Since then the
+  assistant, auto-drafts, nudges, Ask, the daily brief and writing help
+  stopped answering, thread summaries and reply reminders failed, and the
+  prompt-injection check failed closed, which skipped every auto-draft. The
+  defaults are now `@cf/openai/gpt-oss-120b` for the agent and
+  `@cf/meta/llama-4-scout-17b-16e-instruct` (already used for triage) for
+  summaries, reply detection and the injection check. Nothing to do: a
+  deployment that picked no model in Settings → AI providers uses the new
+  ones as soon as it updates. A model you set yourself is kept: the
+  `SUMMARY_MODEL` variable in your environment and your picks in Settings →
+  AI providers still win over the defaults. If what you set is a retired
+  model, such as Kimi K2.5 or K2.6, change it; calls to it fail.
+- The built-in model lists no longer offer models Cloudflare has retired.
+
+## 1.26.1 - 2026-12-19
+
+### Fixed
+
+- **Automatic merging no longer stops over workflow files.** A copy with
+  automatic merging on (`CLOUDMAIL_AUTO_MERGE`) stopped merging by itself the
+  first time a release changed a file under `.github/workflows`, and never
+  started again. **If yours stopped: merge the pull request "Update cloudmail
+  to 1.26.1" (or a newer release) in your copy once by hand.** If the open
+  pull request is for an older release, or there is none, get a fresh one
+  first: Actions → cloudmail update → Run workflow. If your copy gets an issue
+  with that title instead, its link opens the pull request. After that one
+  merge, releases merge by themselves again.
+- Updates leave your copy's workflow files as they are and say which ones in
+  the pull request, without waiting for you. To bring the newer files in, run
+  `npm run update` on your computer once. The three release workflows only run
+  in the public repository, so updates never touch or mention them.
+- 1.26.0 changed `.github/workflows/ci.yml`, which stopped automatic merging
+  in every copy that had it on. This release puts the file back as it was, so
+  a copy that waited on 1.26.0 merges this release by itself on its next daily
+  check, unless it was already waiting on an older release (see above).
+- The tests for the release workflows run only in the public repository. In a
+  copy made before 1.14.0 they failed after an update, because that copy has
+  no `release.yml`, and a failed check also stops automatic merging.
+- The Updates page says what to do when a release is still waiting with
+  automatic merging on.
+
+## 1.26.0 - 2026-12-19
+
+### Changed
+
+- **Incoming mail costs less when nothing listens to it.** Every message used
+  to be handed to the webhook and live event stream objects, even on a
+  deployment with no webhook and no stream client: three extra Durable Object
+  requests and a few storage writes per message, which count against the
+  Workers Free plan's daily allowance. Now each mailbox knows whether anything
+  is listening and skips that work when nothing is. Nothing is lost: the event
+  is still recorded with the message, and sent if a webhook is added later.
+- **The live event stream runs only while it is used.** Mailboxes feed it for
+  24 hours after a client connects, so a client that drops can still catch up.
+  A client connecting for the first time after a quiet day gets events from
+  the moment it connects.
+
+### Fixed
+
+- **Rules no longer slow down on long messages.** Each rule condition used to
+  lowercase the whole message body again. A field is now prepared once per
+  message, and body conditions look at the first 32 KB of text.
+
+## 1.25.1 - 2026-12-19
+
+### Fixed
+
+- **CLI help works for commands with a second name.** `cloudmail approval
+  show --help`, `approval policy --help`, `agent-inbox delete --help`,
+  `import file --help` and `attachment get --help` stopped with a template
+  error instead of printing help.
+
+## 1.25.0 - 2026-12-19
+
+### Fixed
+
+- **`cloudmail draft update` no longer wipes the draft.** Changing one field,
+  such as `--body` or `--attach`, used to clear the recipients, the subject and
+  the conversation the draft belonged to. The CLI now keeps every field you
+  don't pass.
+- **`--attach` on a draft stores the file.** `draft create --attach` and
+  `draft update --attach` on a draft without attachments used to drop the
+  file. For a draft that already has attachments, the CLI now says to pass
+  `--replace-attachments` with the full set instead of dropping the new one.
+
+### Changed
+
+- **The CLI answers the commands agents guess.** `approval get` and
+  `attachment download` now work (as `approval show` and `attachment get`).
+  A wrong guess such as `cloudmail whoami`, `mail folders`, `config list` or
+  `sending status` names the right command, and `cloudmail update` explains how
+  to install the latest CLI. An unknown flag names the one you probably meant,
+  for example `--text` when `mail reply` gets `--body`.
+- **`--select` warns about a field name no result has**, and lists the fields
+  that are there. Before, `--select id,to` quietly returned ids only.
+- `cloudmail guide` says to keep stderr apart from stdout when parsing JSON.
+
 ## 1.24.0 - 2026-12-15
 
 ### Changed

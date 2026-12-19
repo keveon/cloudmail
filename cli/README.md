@@ -81,6 +81,7 @@ cloudmail mail search 'from:alice@example.com has:attachment newer_than:7d'
 cloudmail mail send --to bob@example.com --subject 'Hello' --text 'Morning.'
 cloudmail mail reply <message-id> --text 'Thanks, will do.'
 cloudmail draft create --to bob@example.com --subject 'Draft' --body 'Later.'
+cloudmail draft update <draft-id> --body-file reply.html   # other fields are kept
 cloudmail mail send --to bob@example.com --subject 'Q3 plan' --markdown-file plan.md
 
 # Organise
@@ -91,8 +92,12 @@ cloudmail label apply <message-id> <label-id>
 cloudmail mail delete <message-id>
 
 # Automate
+cloudmail rule preview --if automated:is_true --unless sender_known:is_true --then archive
 cloudmail rule create --name Receipts \
     --if subject:contains:receipt --then move_to_folder:archive
+cloudmail forward-address add archive@example.org   # the address confirms from its inbox
+cloudmail rule create --name 'Replies' --when reply_received \
+    --if always:is_true --then forward:archive@example.org
 cloudmail schedule create --to bob@example.com --subject Reminder \
     --text 'As discussed.' --in 4h
 
