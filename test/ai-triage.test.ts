@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+	EXPECTED_MAIL_RULE,
 	MAX_INBOX_TABS,
 	MAX_LABELS_PER_MESSAGE,
 	TRIAGE_PRESETS,
@@ -185,6 +186,49 @@ describe("injection guard in the prompt", () => {
 		expect(req.system).toContain("s0@x.example");
 		expect(req.system).toContain("NOT Customers");
 		expect(req.system).not.toContain("s8@x.example");
+	});
+});
+
+describe("the rule for labels that move mail", () => {
+	const message = { from: "a@b.c", subject: "s", text: "t" };
+
+	it("is in the prompt whenever a label has a folder, before the confidence question", () => {
+		const req = buildClassifyRequest({
+			labels: [
+				{ id: "lab-cust", name: "Customers", prompt: "Mail from customers" },
+				{ id: "lab-spam", name: "Spam", prompt: "Spam and scams", moveToFolder: "spam" },
+			],
+			message,
+			wantVerdict: false,
+			nonce: "n",
+		});
+		expect(req.system).toContain(EXPECTED_MAIL_RULE);
+		expect(req.system.indexOf(EXPECTED_MAIL_RULE)).toBeLessThan(req.system.indexOf("label_confidence"));
+	});
+
+	it("is left out when no label moves mail, so plain labelling keeps its prompt", () => {
+		const req = buildClassifyRequest({
+			labels: [{ id: "lab-cust", name: "Customers", prompt: "Mail from customers" }],
+			message,
+			wantVerdict: false,
+			nonce: "n",
+		});
+		expect(req.system).not.toContain(EXPECTED_MAIL_RULE);
+		expect(req.system).not.toContain("label_confidence");
+	});
+
+	it("limits itself to spam and cold outreach, so a person's own moving label still gets its mail", () => {
+		// The model is not told which labels have a folder. A rule about "labels
+		// that move mail" would talk it out of a Receipts label filed in Finance.
+		expect(EXPECTED_MAIL_RULE).not.toMatch(/label that moves|labels that move/i);
+		expect(EXPECTED_MAIL_RULE).toContain("Spam and cold outreach labels are only for");
+		expect(EXPECTED_MAIL_RULE).toContain("Other labels still apply");
+	});
+
+	it("names the mail a small model was measured filing as spam", () => {
+		for (const kind of ["sign-in links and codes", "invoices and receipts", "the user's own product", "sign-ups", "payments"]) {
+			expect(EXPECTED_MAIL_RULE).toContain(kind);
+		}
 	});
 });
 

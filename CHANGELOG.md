@@ -24,6 +24,65 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.29.1 - 2026-12-19
+
+### Fixed
+
+- **AI triage filed real mail as Spam.** Since 1.26.2 made the AI checks work
+  again, a mailbox with the Spam or Cold outreach label switched on could
+  have ordinary mail moved to Spam or Sales pitch: sign-in codes, invoice
+  notices, login alerts, and its own product's notifications (new sign-ups,
+  payments). The default triage model, Llama 4 Scout, labelled about 3 in 10
+  ordinary messages spam and said it was sure. Three changes:
+  - Mail that passed sender authentication and comes from the mailbox's own
+    domain is never moved by an AI label. It still gets the label and stays
+    where it was. A forged From on your domain fails authentication and is
+    not covered.
+  - The default triage model is now
+    `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. On the same 87 ordinary
+    messages it moved none to Spam, where Llama 4 Scout moved 25. A model you
+    picked for triage in Settings → AI providers is kept.
+  - The triage prompt now says that mail from services you have an account
+    with, and your own product's notifications, are neither spam nor cold
+    outreach. It is sent only when a label moves mail.
+- **Check your folders.** If AI triage was on with the Spam or Cold outreach
+  label after you updated to 1.26.2 through 1.29.0, look through Spam and
+  Sales pitch in those mailboxes and move back anything that is not junk.
+  Moving a message back also teaches triage not to label mail like it.
+
+## 1.29.0 - 2026-12-19
+
+This release adds a Durable Object class (`ConnectorDO`, migration `v8`).
+Updating applies it on its own, with nothing to do by hand. Once it is
+deployed, Cloudflare will not roll the Worker back to a version from before
+it (`wrangler rollback` to 1.28.x is refused); a fix comes as a newer release.
+
+### Added
+
+- **Integrations, starting with Discord.** Workspace settings has a new
+  Integrations section. An administrator installs an integration once; then
+  anyone who manages a mailbox's settings can make a **connection**, such as
+  a Discord channel, by pasting its webhook URL. A rule action **Notify**
+  posts a short card for each matching message: sender, subject, a snippet
+  and a link back to the message. Nothing runs and nothing costs anything
+  until a rule uses one.
+- Delivery is queued per connection, retried when Discord is busy or rate
+  limits, and paused with a reason when Discord refuses the URL (the webhook
+  was deleted). Replacing the URL sends what waited, up to 3 days. Each
+  connection lists its recent notifications, with Retry, and has a Test
+  button. Notifications go only to Discord's own hosts and only for the
+  mailboxes the connection covers, checked when each one is sent.
+- The webhook URL is encrypted at rest, as AI provider keys are, and is
+  never shown again; the app shows its last four characters.
+- API: `GET /api/v1/adapters`, `POST /api/v1/adapters/:type/install`,
+  `DELETE /api/v1/adapters/:type`, and `/api/v1/connections` with `test`,
+  `deliveries`, `retry` and `adopt`. CLI: `cloudmail adapter` and
+  `cloudmail connection`, and `--then notify:<id>` on rules. MCP:
+  `list_adapters`, `install_adapter`, `list_connections`,
+  `create_connection`, `test_connection` and `delete_connection`. The SDK
+  sources in this repository have `adapters` and `connections`; they reach
+  npm and PyPI with the next SDK release.
+
 ## 1.28.0 - 2026-12-19
 
 ### Added
