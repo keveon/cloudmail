@@ -132,7 +132,7 @@ describe("every role resolves to today's Workers AI model", () => {
 		summary: "@cf/meta/llama-4-scout-17b-16e-instruct",
 		followup_classifier: "@cf/meta/llama-4-scout-17b-16e-instruct",
 		injection_scanner: "@cf/meta/llama-4-scout-17b-16e-instruct",
-		triage: "@cf/meta/llama-4-scout-17b-16e-instruct",
+		triage: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		draft_verifier: "@cf/meta/llama-4-scout-17b-16e-instruct",
 		embeddings: "@cf/baai/bge-m3",
 	};
@@ -144,7 +144,7 @@ describe("every role resolves to today's Workers AI model", () => {
 			"@cf/openai/gpt-oss-120b",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
-			"@cf/meta/llama-4-scout-17b-16e-instruct",
+			"@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
 		]);
@@ -165,8 +165,10 @@ describe("every role resolves to today's Workers AI model", () => {
 	});
 
 	it("SUMMARY_MODEL (env) and a per-call override still win for summaries only", async () => {
-		const env = { AI: binding() as never, SUMMARY_MODEL: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" };
-		expect((await resolveModel(env, "summary", { config: null })).modelId).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+		// Not the triage default, or the triage line below would pass even if the variable leaked into it.
+		const env = { AI: binding() as never, SUMMARY_MODEL: "@cf/meta/llama-3.1-8b-instruct" };
+		expect(env.SUMMARY_MODEL).not.toBe(TRIAGE_MODEL);
+		expect((await resolveModel(env, "summary", { config: null })).modelId).toBe("@cf/meta/llama-3.1-8b-instruct");
 		expect((await resolveModel(env, "triage", { config: null })).modelId).toBe(TRIAGE_MODEL);
 		expect((await resolveModel(env, "summary", { config: null, workersAiModel: "@cf/x/y" })).modelId).toBe("@cf/x/y");
 	});
