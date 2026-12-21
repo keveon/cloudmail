@@ -341,7 +341,29 @@ const schemas: Record<string, SchemaObject> = {
 		consecutiveFailures: int(),
 		lastSuccessAt: nullable(int()),
 		lastFailureAt: nullable(int()),
+		engine: strEnum(["legacy", "shard"], {
+			description:
+				"Which engine sends its deliveries: `shard`, its own queue (Durable Object), or `legacy`, the deployment's shared queue. See GET /api/v1/webhooks/engine.",
+		}),
 	}),
+	WebhookEngine: obj(
+		{
+			target: strEnum(["shard", "legacy"], {
+				description: "Where endpoints should run. `shard` (default): moved one at a time to their own queues. `legacy`: all back to the shared queue at once.",
+			}),
+			available: bool({ description: "Whether shards can be used here (the CONNECTORS Durable Object binding exists)." }),
+			endpoints: obj({ legacy: int(), shard: int() }, ["legacy", "shard"]),
+			pending: obj(
+				{
+					legacy: int({ description: "Deliveries waiting in the shared queue." }),
+					shard: int({ description: "Deliveries waiting in endpoints' own queues, as they last reported." }),
+				},
+				["legacy", "shard"],
+			),
+			handingOver: int({ description: "Events accepted but not yet handed to an endpoint's own queue." }),
+		},
+		["target", "available", "endpoints", "pending", "handingOver"],
+	),
 	WebhookDelivery: obj({
 		id: str(),
 		endpointId: str(),
@@ -1481,6 +1503,7 @@ const schemas: Record<string, SchemaObject> = {
 			description: str(),
 			secretLabel: str({ description: "What the credential is." }),
 			secretHelp: str({ description: "Where to get it." }),
+			needsPairing: bool({ description: "Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent." }),
 			installed: bool(),
 		},
 		["type", "label", "description", "secretLabel", "secretHelp", "installed"],
@@ -1493,13 +1516,19 @@ const schemas: Record<string, SchemaObject> = {
 			mailboxes: nullable(arr(str({ description: "Mailboxes whose rules may use it; null for every mailbox." }))),
 			status: strEnum(["active", "paused"]),
 			pausedReason: nullable(str()),
-			secretHint: str({ description: "The end of the credential. The credential itself is never returned." }),
+			secretHint: str({ description: "The end of the credential (for ntfy, also its server). The credential itself is never returned." }),
+			options: ref("ConnectionOptions"),
 			createdBy: nullable(str()),
 			createdAt: str(),
 			updatedAt: str(),
 		},
-		["id", "adapter", "name", "mailboxes", "status", "secretHint", "createdAt", "updatedAt"],
+		["id", "adapter", "name", "mailboxes", "status", "secretHint", "options", "createdAt", "updatedAt"],
 	),
+	ConnectionOptions: obj({
+		chatId: str({ description: "Telegram: the paired chat (a user or group id, or a channel's @name)." }),
+		chatName: str({ description: "Telegram: the chat's name when it was paired." }),
+	}),
+	TelegramChat: obj({ id: str(), name: str(), type: str({ description: "private, group, supergroup or channel." }) }, ["id", "name", "type"]),
 	NotifyDelivery: obj(
 		{
 			id: str(),
@@ -6122,15 +6151,16 @@ const routes: RouteDef[] = [
 		path: "/api/v1/connections",
 		operationId: "createConnection",
 		tag: "Integrations",
-		summary: "Connect a destination (a Discord channel, say) for some mailboxes",
+		summary: "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic) for some mailboxes",
 		description:
-			"`secret` is the adapter's credential (for Discord, the channel webhook URL). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
+			"`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
 		body: obj(
 			{
 				adapter: strEnum([...ADAPTER_TYPES]),
 				name: str({ minLength: 1, maxLength: 100 }),
 				mailboxes: nullable(arr(str(), { minItems: 1, maxItems: 100 })),
 				secret: str({ minLength: 1, maxLength: 2000 }),
+				options: ref("ConnectionOptions"),
 			},
 			["adapter", "name", "mailboxes", "secret"],
 		),
@@ -6156,9 +6186,22 @@ const routes: RouteDef[] = [
 			name: str({ minLength: 1, maxLength: 100 }),
 			mailboxes: nullable(arr(str(), { minItems: 1, maxItems: 100 })),
 			secret: str({ minLength: 1, maxLength: 2000 }),
+			options: ref("ConnectionOptions"),
 		}),
 		responses: { 200: json(ref("Connection")) },
-		errors: [403, 404, 422],
+		errors: [403, 404, 409, 422],
+	},
+	{
+		method: "POST",
+		path: "/api/v1/connections/:id/pair",
+		operationId: "pairConnection",
+		tag: "Integrations",
+		summary: "Telegram: list the chats that messaged the bot, or pair one",
+		description:
+			"Without `chatId`, lists the chats that wrote to the bot lately (Telegram's getUpdates). With `chatId` from that list, pairs it; a chat that never wrote to the bot is refused. Pairing lifts a \"pair a chat first\" pause.",
+		body: obj({ chatId: str({ maxLength: 40 }) }),
+		responses: { 200: json(obj({ chats: arr(ref("TelegramChat")), connection: ref("Connection") }, ["chats", "connection"])) },
+		errors: [404, 409, 422, 502, 503],
 	},
 	{
 		method: "DELETE",
@@ -6233,6 +6276,31 @@ const routes: RouteDef[] = [
 		),
 		responses: { 201: json(obj({ webhook: ref("Webhook"), secret: str({ description: "whsec_…, shown once." }) }), "Created") },
 		errors: [503],
+	},
+	{
+		method: "GET",
+		path: "/api/v1/webhooks/engine",
+		operationId: "getWebhookEngine",
+		tag: "Webhooks",
+		summary: "How webhooks are sent: each endpoint's own queue or the shared one (administrators)",
+		description:
+			"Since 1.31.0 each endpoint moves to its own queue (a Durable Object), one at a time, with the same ids, payloads, signatures and event ids. " +
+			"Events queued before an endpoint moved are still sent from the shared queue, and its delivery log merges both.",
+		responses: { 200: json(obj({ engine: ref("WebhookEngine") }, ["engine"])) },
+		errors: [403, 503],
+	},
+	{
+		method: "PUT",
+		path: "/api/v1/webhooks/engine",
+		operationId: "setWebhookEngine",
+		tag: "Webhooks",
+		summary: "Choose where endpoints run; `legacy` moves them all back at once (administrators)",
+		description:
+			"`legacy` is the roll back: new events and events not yet handed over queue in the shared queue at once, and each endpoint's own queue still sends what it already has. " +
+			"Set it, and wait until `pending.shard` is 0, before deploying a version older than 1.31.0.",
+		body: obj({ target: strEnum(["shard", "legacy"]) }, ["target"]),
+		responses: { 200: json(obj({ engine: ref("WebhookEngine") }, ["engine"])) },
+		errors: [400, 403, 503],
 	},
 	{
 		method: "GET",

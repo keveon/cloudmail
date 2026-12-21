@@ -17,12 +17,171 @@ A release heading can carry two flags:
 <!--
 Format, read by scripts/release-notes.mjs and the licence server's release
 feed. Each release is "## X.Y.Z - YYYY-MM-DD", then optional " [security]" and
-" [manual]". A release is made by bumping "version" in package.json and adding
-its entry here in the same pull request; on merge, release.yml tags the
-repository and publishes the GitHub Release. Patch: fixes only. Minor: new
+" [manual]". Changes waiting for a release go under "## Unreleased", always
+the first heading. A release pull request (branch release/X.Y.Z) bumps
+"version" in package.json and renames them to the release's entry, after the
+code ran on our own deployment; on merge, release.yml tags the repository and
+publishes the GitHub Release. See docs/releasing.md. Patch: fixes only. Minor: new
 features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
+
+## Unreleased
+
+## 1.31.2 - 2026-12-21 [security]
+
+### Security
+
+- **Updated the libraries that handle mail, requests and the editor** to
+  versions with published security fixes. Update soon.
+  - `hono` 4.13.27: the server's router and middleware.
+  - `dompurify` 3.5.2: cleans message HTML before it is shown.
+  - `markdown-it` 14.3.4 and `linkify-it` 5.0.4: render Markdown bodies.
+    Some messages could take very long to render.
+  - `react-router` 7.18.8: pages and server rendering. Some paths could take
+    very long to match.
+  - `drizzle-orm` 0.45.4: SQL identifier escaping.
+  - The editor (Tiptap 3.35.3, `prosemirror-view` 1.44.4): an XSS issue on
+    paste and slow Markdown parsing.
+  - `@dicebear` 9.4.3: sender pictures, SVG injection.
+
+  Nothing changes in how the app works, and there is nothing to do after the
+  update.
+
+## 1.31.1 - 2026-12-21
+
+### Fixed
+
+Three edge cases in 1.31.0's per-endpoint webhook queues, from review:
+
+- **While the licence is locked**, an endpoint's own queue now still tells
+  the deployment how many deliveries it holds, so `pending.shard` in
+  `cloudmail webhook engine` is right. The roll back steps wait for that
+  number to reach 0.
+- **If an endpoint's queue could not report back** (an endpoint switched off
+  after a 410, a failure streak, a pause), it reports again before it reads
+  the endpoint's settings, instead of overwriting what it found.
+- **A long backlog of retries** in the shared queue can no longer hold back
+  moving endpoints to their own queues: due work takes turns.
+
+## 1.31.0 - 2026-12-21
+
+### Changed
+
+- **Each webhook endpoint is sent from its own queue.** Until now every
+  endpoint shared one queue, so one slow or failing receiver held up the
+  others. Each endpoint now gets its own queue (a Durable Object of the
+  kind integrations already use, so there is no new Cloudflare resource and
+  nothing to set up). Endpoint ids, URLs, secrets, payloads, signatures, event
+  ids and the retry schedule are unchanged. After the update, endpoints move
+  one at a time, about every 15 seconds. Deliveries queued before an endpoint
+  moved still go out from the shared queue, and its delivery log shows both.
+  Deliveries from an endpoint's own queue have longer ids
+  (`whd_<endpoint>_<uuid>`). If an endpoint's queue cannot be reached for 15
+  minutes, its waiting events go out from the shared queue instead and it
+  stays there for an hour. In that rare case an event can arrive twice under
+  two delivery ids: receivers should drop repeats by the event `id`.
+- New for administrators: `GET /api/v1/webhooks/engine` (also
+  `cloudmail webhook engine` and the MCP tool `get_webhook_engine`) shows the
+  move. `PUT /api/v1/webhooks/engine` with `{"target": "legacy"}`
+  (`cloudmail webhook engine --set legacy`) moves every endpoint back at once.
+  Each webhook in the API now has an `engine` field: `shard` or `legacy`.
+
+### What to check after updating
+
+- `cloudmail webhook engine` (or the API): `endpoints.shard` reaches the
+  number of endpoints within a few minutes, and `handingOver` stays near 0.
+- Each endpoint's delivery log (Settings → Webhooks) keeps showing new
+  deliveries as before, and **Send test** still succeeds.
+
+### Before rolling back
+
+- 1.30.x cannot read the endpoints' own queues. Run
+  `cloudmail webhook engine --set legacy` first, and wait until
+  `pending.shard` is 0, before deploying an older version.
+
+### Fixed
+
+- Changing only a rule's trigger to `sent`, `bounced`, `opened` or
+  `followup_due`, when the rule had actions other than Notify, answered 422
+  without a code. It now carries `code: "event_rule_actions"`, like creating
+  such a rule.
+
+## 1.30.1 - 2026-12-21
+
+### Fixed
+
+- **The new rule triggers in the app and the CLI.** 1.30.0 added rules that
+  run when you send a message, when it bounces, when it is opened and when a
+  follow-up comes due, but only the API, the SDKs and MCP could make them.
+  The rule editor's **When** menu now has them, offers only **Notify** for
+  them, and keeps a rule's Notify actions when you switch to one. The CLI
+  takes `--when sent`, `bounced`, `opened` and `followup_due`, and says
+  before sending when such a rule asks for anything but `notify:`.
+- Creating such a rule with an action other than Notify through the API
+  answered 500. It now answers 422 with code `event_rule_actions`, and a rule
+  limit reached in storage answers 422 as intended.
+- **ntfy.sh and its daily limit.** The public ntfy.sh limits anonymous
+  messages per sending IP, and Cloudflare Workers share their outgoing IPs,
+  so it can refuse with "daily message quota reached". CloudMail waits and
+  retries, but use an ntfy.sh access token (`?auth=`) or your own ntfy
+  server for notifications you rely on. The Integrations docs say so.
+
+## 1.30.0 - 2026-12-21
+
+### Added
+
+- **Slack, Telegram, Microsoft Teams and ntfy integrations**, beside
+  Discord. An administrator installs each one in Workspace settings →
+  Integrations; then a rule's **Notify** action can post to a Slack channel
+  (incoming webhook), a Telegram chat (your own bot), a Teams channel (a
+  Workflows URL) or a phone through ntfy (ntfy.sh or your own server). Each
+  calls only its own service, and nothing in an email can ping a channel.
+- **Telegram pairing.** Make a Telegram connection with your bot's token,
+  send the bot a message, then pick the chat in the app,
+  `cloudmail connection pair` or MCP `pair_connection`.
+- **Rules on mail you sent.** A rule can now run when a message is sent,
+  bounces, is first opened, or a follow-up reminder comes due with no reply.
+  These rules notify (for example "Bounced: Invoice 42" in Slack). A
+  mailbox does this work only while it has such a rule.
+- **New webhook event `followup.due`** when a follow-up reminder comes due.
+- **Update pull requests explain a Durable Object migration.** When a future
+  release adds one, its update pull request says that the Workers Builds
+  preview check fails for that reason (Cloudflare cannot upload a preview of a
+  migration) and that merging is safe.
+
+### Changed
+
+- In Discord notifications the field that named the mailbox is now called
+  "Mailbox" (it was "To").
+- Replacing a Telegram connection's bot token clears its paired chat: pair
+  the new bot again.
+
+### Before rolling back
+
+- 1.29.x does not know the new rule triggers and would run a "sent",
+  "bounced", "opened" or "follow-up due" rule on every incoming message, and
+  it cannot send to Slack, Telegram, Teams or ntfy connections. Turn off the
+  rules that notify through those, and the event rules, before deploying an
+  older version.
+- Let the Slack, Telegram, Teams and ntfy connections send what they have
+  queued before rolling back. 1.29.x does not send to them. With Discord
+  installed, it fails queued Slack, Teams and ntfy notifications at once;
+  Telegram ones, and all of them without Discord, are retried and fail after
+  3 days. It keeps only a connection's 200 most recent finished
+  notifications. After updating again, failed ones that were kept can be sent
+  with Retry: the app lists the latest 50, and
+  `GET /api/v1/connections/:id/deliveries?limit=200` lists the rest.
+
+## 1.29.2 - 2026-12-20
+
+### Changed
+
+- **One email about forwarding that was already on.** For a mailbox that
+  forwarded mail before forward addresses had to confirm, its people get one
+  email naming the address, with a link to turn forwarding off. Forwarding
+  itself keeps working as before. If the email could not be sent, it is tried
+  again later, and it is not sent while forwarding points somewhere else.
 
 ## 1.29.1 - 2026-12-19
 

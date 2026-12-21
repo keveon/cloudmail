@@ -25,6 +25,7 @@ import {
 	MAX_RULE_UNLESS,
 	describeAction,
 	describeCondition,
+	isEventTrigger,
 	parseRuleSize,
 	ruleFieldLabel,
 	ruleOperatorLabel,
@@ -38,6 +39,7 @@ import {
 	type RuleTrigger,
 } from "shared/rules";
 import { getFolderDisplayName } from "shared/folders";
+import { ADAPTERS, type Connection } from "shared/adapters";
 import type { RulePreview } from "~/types";
 import { ApiError } from "~/services/api";
 import { errorMessage } from "~/lib/toast";
@@ -161,6 +163,17 @@ function valuePlaceholder(condition: RuleCondition): string {
 	return "value";
 }
 
+/** A Telegram connection with no chat paired yet sends nothing, so it cannot be picked. */
+function connectionUnpaired(connection: Connection): boolean {
+	return !!ADAPTERS[connection.adapter]?.needsPairing && !connection.options?.chatId;
+}
+
+/** "#support (Slack)", or "#alerts (Telegram, not paired)". */
+function connectionLabel(connection: Connection): string {
+	const app = ADAPTERS[connection.adapter]?.label ?? connection.adapter;
+	return `${connection.name} (${app}${connectionUnpaired(connection) ? ", not paired" : ""})`;
+}
+
 type ActionNeeds = "folder" | "label" | "priority" | "forward" | "mailbox" | "template" | "connection";
 
 const ACTIONS: { value: RuleActionType; label: string; needs?: ActionNeeds }[] = [
@@ -180,9 +193,14 @@ const ACTIONS: { value: RuleActionType; label: string; needs?: ActionNeeds }[] =
 	{ value: "notify", label: "Notify", needs: "connection" },
 ];
 
-const TRIGGERS: { value: RuleTrigger; label: string }[] = [
+const TRIGGERS: { value: RuleTrigger; label: string; short?: string }[] = [
 	{ value: "received", label: "A message arrives" },
-	{ value: "reply_received", label: "A reply to mail you sent arrives" },
+	{ value: "reply_received", label: "A reply to mail you sent arrives", short: "Replies to your mail" },
+	// Event rules: about mail this mailbox sent; they can only notify.
+	{ value: "sent", label: "You send a message", short: "When you send" },
+	{ value: "bounced", label: "A message you sent bounces", short: "When mail bounces" },
+	{ value: "opened", label: "A message you sent is opened", short: "When mail is opened" },
+	{ value: "followup_due", label: "A follow-up reminder comes due", short: "When a follow-up is due" },
 ];
 
 interface Draft {
@@ -444,7 +462,7 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 		}
 		if (action.type === "notify") {
 			const connection = connections.find((c) => c.id === action.value);
-			return `Notify ${connection?.name ?? "an integration"}`;
+			return `Notify ${connection ? connectionLabel(connection) : "an integration"}`;
 		}
 		if (action.type === "reply_with_template") {
 			const template = templates.find((t) => t.slug === action.value);
@@ -456,7 +474,8 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 	/** One line for the list: When, If, Then, Unless. */
 	const describeRule = (rule: Rule): string => {
 		const parts: string[] = [];
-		if ((rule.trigger ?? "received") === "reply_received") parts.push("Replies to your mail");
+		const when = TRIGGERS.find((t) => t.value === (rule.trigger ?? "received"))?.short;
+		if (when) parts.push(when);
 		const conditions = rule.conditions
 			.map(describeCondition)
 			.join(rule.match_type === "any" ? " or " : " and ");
@@ -719,7 +738,17 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 						<span className="text-xs font-medium text-text-secondary">When</span>
 						<select
 							value={draft.trigger}
-							onChange={(e) => edit({ ...draft, trigger: e.target.value as RuleTrigger })}
+							onChange={(e) => {
+								const trigger = e.target.value as RuleTrigger;
+								if (!isEventTrigger(trigger)) return edit({ ...draft, trigger });
+								// An event rule can only notify: keep its Notify actions, or start with one.
+								const kept = draft.actions.filter((a) => a.type === "notify");
+								edit({
+									...draft,
+									trigger,
+									actions: kept.length > 0 ? kept : [{ type: "notify", value: connections.find((c) => !connectionUnpaired(c))?.id ?? "" }],
+								});
+							}}
 							aria-label="When"
 							className={selectClass}
 						>
@@ -851,9 +880,13 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 							if (action.value && spec?.needs === "template" && !templateChoices.some((t) => t.slug === action.value)) {
 								templateChoices.push({ slug: action.value, name: `${action.value} (deleted)` });
 							}
-							const connectionChoices = connections.map((c) => ({ id: c.id, name: c.name }));
+							const connectionChoices = connections.map((c) => ({
+								id: c.id,
+								name: connectionLabel(c),
+								disabled: connectionUnpaired(c),
+							}));
 							if (action.value && spec?.needs === "connection" && !connectionChoices.some((c) => c.id === action.value)) {
-								connectionChoices.push({ id: action.value, name: "(no longer available)" });
+								connectionChoices.push({ id: action.value, name: "(no longer available)", disabled: false });
 							}
 							const mailboxChoices = otherMailboxes.map((m) => m.id);
 							if (action.value && spec?.needs === "mailbox" && !mailboxChoices.includes(action.value)) {
@@ -884,7 +917,7 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 																			: nextSpec?.needs === "template"
 																				? (templates[0]?.slug ?? "")
 																				: nextSpec?.needs === "connection"
-																					? (connections[0]?.id ?? "")
+																					? (connections.find((c) => !connectionUnpaired(c))?.id ?? "")
 																					: undefined,
 												};
 												edit({ ...draft, actions: next });
@@ -892,7 +925,7 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 											aria-label="Action"
 											className={selectClass}
 										>
-											{ACTIONS.map((a) => (
+											{(isEventTrigger(draft.trigger) ? ACTIONS.filter((a) => a.value === "notify") : ACTIONS).map((a) => (
 												<option key={a.value} value={a.value}>
 													{a.label}
 												</option>
@@ -985,7 +1018,7 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 											>
 												{!action.value && <option value="">Choose an integration</option>}
 												{connectionChoices.map((c) => (
-													<option key={c.id} value={c.id}>
+													<option key={c.id} value={c.id} disabled={c.disabled}>
 														{c.name}
 													</option>
 												))}
@@ -1065,6 +1098,17 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 										</p>
 									)}
 									{spec?.needs === "connection" &&
+										connections.length > 0 &&
+										connections.every(connectionUnpaired) && (
+											<p className="mt-1 text-[11px] text-text-secondary">
+												Pair a chat in{" "}
+												<Link to="/settings/integrations" className="font-medium text-violet hover:underline">
+													Integrations
+												</Link>{" "}
+												first.
+											</p>
+										)}
+									{spec?.needs === "connection" &&
 										connections.length === 0 &&
 										connectionsQuery.isSuccess && (
 											<p className="mt-1 text-[11px] text-text-secondary">
@@ -1090,7 +1134,12 @@ export default function RulesSettings({ mailboxId }: { mailboxId: string }) {
 								onClick={() =>
 									edit({
 										...draft,
-										actions: [...draft.actions, { type: "mark_read" }],
+										actions: [
+											...draft.actions,
+											isEventTrigger(draft.trigger)
+												? { type: "notify", value: connections.find((c) => !connectionUnpaired(c))?.id ?? "" }
+												: { type: "mark_read" },
+										],
 									})
 								}
 								className={ADD_LINK_CLASS}

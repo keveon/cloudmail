@@ -31,6 +31,71 @@ interface Row {
 
 /** Storage flag: the forward set in mailbox settings before addresses were confirmed has been kept. */
 export const FORWARD_GRANDFATHERED_KEY = "forward:grandfathered";
+/**
+ * The notice about the kept forward: `true` once the mailbox's people were
+ * told, or `{ retryAt, tries }` while a try is under way or failed. Apart from
+ * the flag above because 1.27.0 kept forwards without telling anyone.
+ */
+export const FORWARD_GRANDFATHER_NOTICED_KEY = "forward:grandfather-noticed";
+/** A notice nobody received is tried again after this long, */
+export const GRANDFATHER_NOTICE_RETRY_MS = 6 * 60 * 60 * 1000;
+/** at most this many times in all. */
+export const GRANDFATHER_NOTICE_MAX_TRIES = 5;
+
+type NoticeState = true | { retryAt: number; tries: number } | undefined;
+
+/**
+ * The kept (grandfathered) forward to tell the mailbox's people about now, or
+ * null. Covers forwards kept by 1.27.0, which sent no notice.
+ *
+ * Only while the kept address is the active forward (`active`): after the
+ * mailbox moved to another address the notice would name one mail no longer
+ * goes to, so it waits in case the mailbox moves back. A claim holds off other
+ * tries for GRANDFATHER_NOTICE_RETRY_MS; settleGrandfatherNotice records the
+ * outcome, so a notice nobody received is tried again.
+ */
+export async function claimGrandfatherNotice(ctx: DurableObjectState, active: string | null | undefined, now: number): Promise<string | null> {
+	const state = await ctx.storage.get<NoticeState>(FORWARD_GRANDFATHER_NOTICED_KEY);
+	if (state === true) return null;
+	if (state && Number(state.retryAt) > now) return null;
+	// Only once the kept forward is known: a mailbox not yet checked keeps its chance.
+	if (!(await ctx.storage.get<boolean>(FORWARD_GRANDFATHERED_KEY))) return null;
+	const anyKept = ctx.storage.sql.exec(`SELECT 1 FROM forward_addresses WHERE source = 'grandfathered' LIMIT 1`).toArray().length > 0;
+	if (!anyKept) {
+		// Nothing was kept (or it was removed): nothing to tell.
+		await ctx.storage.put(FORWARD_GRANDFATHER_NOTICED_KEY, true);
+		return null;
+	}
+	const address = normalizeForwardAddress(active);
+	if (!address) return null;
+	const kept = ctx.storage.sql
+		.exec(`SELECT address FROM forward_addresses WHERE source = 'grandfathered' AND address = ?`, address)
+		.toArray()[0] as { address: string } | undefined;
+	if (!kept) return null;
+	const previousTries = state ? Number(state.tries) || 0 : 0;
+	if (previousTries >= GRANDFATHER_NOTICE_MAX_TRIES) {
+		// The last try never reported back: give up.
+		await ctx.storage.put(FORWARD_GRANDFATHER_NOTICED_KEY, true);
+		return null;
+	}
+	await ctx.storage.put(FORWARD_GRANDFATHER_NOTICED_KEY, { retryAt: now + GRANDFATHER_NOTICE_RETRY_MS, tries: previousTries + 1 });
+	return kept.address;
+}
+
+/**
+ * Record a claimed notice's outcome: received by someone is done; otherwise
+ * it waits for its retry, and after the last try it is given up.
+ */
+export async function settleGrandfatherNotice(ctx: DurableObjectState, delivered: boolean): Promise<void> {
+	if (delivered) {
+		await ctx.storage.put(FORWARD_GRANDFATHER_NOTICED_KEY, true);
+		return;
+	}
+	const state = await ctx.storage.get<NoticeState>(FORWARD_GRANDFATHER_NOTICED_KEY);
+	if (state && state !== true && Number(state.tries) >= GRANDFATHER_NOTICE_MAX_TRIES) {
+		await ctx.storage.put(FORWARD_GRANDFATHER_NOTICED_KEY, true);
+	}
+}
 
 export class ForwardAddressError extends Error {
 	constructor(
