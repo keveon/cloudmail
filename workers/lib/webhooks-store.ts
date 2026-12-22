@@ -56,7 +56,14 @@ export interface WebhookEndpoint {
 	consecutiveFailures: number;
 	lastSuccessAt: number | null;
 	lastFailureAt: number | null;
+	/**
+	 * Which engine sends its deliveries: `legacy`, this registry's own queue,
+	 * or `shard`, a Durable Object of its own (./webhook-shard.ts).
+	 */
+	engine: WebhookEngine;
 }
+
+export type WebhookEngine = "legacy" | "shard";
 
 export interface WebhookAttempt {
 	attempt: number;
@@ -255,6 +262,56 @@ const MIGRATIONS: { name: string; statements: string[] }[] = [
 			)`,
 		],
 	},
+	{
+		// Per-adapter settings that are not secret (Telegram's paired chat).
+		name: "0004_connection_options",
+		statements: [`ALTER TABLE connections ADD COLUMN options TEXT`],
+	},
+	{
+		// Delivery shards (./webhook-shard.ts): which engine sends an endpoint's
+		// deliveries, a revision that every change to the row moves on (so a
+		// shard's status report never overwrites a newer change), the events
+		// waiting to be handed to a shard, and shard clean-ups still to do.
+		name: "0005_webhook_shards",
+		statements: [
+			`ALTER TABLE webhook_endpoints ADD COLUMN engine TEXT NOT NULL DEFAULT 'legacy'`,
+			`ALTER TABLE webhook_endpoints ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`,
+			// Set once a shard has been used, so its log is read and it is cleaned up.
+			`ALTER TABLE webhook_endpoints ADD COLUMN shard_used INTEGER NOT NULL DEFAULT 0`,
+			// Deliveries waiting in the shard, as it last reported.
+			`ALTER TABLE webhook_endpoints ADD COLUMN shard_pending INTEGER NOT NULL DEFAULT 0`,
+			// After a fall back to legacy, not switched again before this.
+			`ALTER TABLE webhook_endpoints ADD COLUMN engine_hold_until INTEGER`,
+			`ALTER TABLE webhook_endpoints ADD COLUMN engine_note TEXT`,
+			`CREATE TABLE IF NOT EXISTS webhook_shard_outbox (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				endpoint_id TEXT NOT NULL,
+				event_id TEXT NOT NULL,
+				event_type TEXT NOT NULL,
+				mailbox TEXT NOT NULL,
+				payload TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				next_at INTEGER NOT NULL,
+				-- Held while a hand-over is in flight, so a roll back or a second
+				-- hand-over cannot also queue it.
+				lease_until INTEGER,
+				-- Set just before it is first sent to the shard. From then on the shard
+				-- may hold it (an answer can be lost), so it is never queued here by a
+				-- roll back, only by the fall back.
+				offered INTEGER NOT NULL DEFAULT 0
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_webhook_shard_outbox_due ON webhook_shard_outbox(next_at)`,
+			`CREATE TABLE IF NOT EXISTS webhook_shard_cleanup (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				endpoint_id TEXT NOT NULL,
+				action TEXT NOT NULL,
+				arg TEXT,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				next_at INTEGER NOT NULL
+			)`,
+		],
+	},
 ];
 
 export const WEBHOOK_MIGRATION_NAMES = MIGRATIONS.map((m) => m.name);
@@ -288,6 +345,7 @@ function rowToEndpoint(row: any): WebhookEndpoint {
 		consecutiveFailures: Number(row.consecutive_failures ?? 0),
 		lastSuccessAt: row.last_success_at == null ? null : Number(row.last_success_at),
 		lastFailureAt: row.last_failure_at == null ? null : Number(row.last_failure_at),
+		engine: row.engine === "shard" ? "shard" : "legacy",
 	};
 }
 
@@ -349,6 +407,58 @@ export interface EnqueueInput {
 	now: number;
 }
 
+/** What a shard must still be told: empty itself, forget a mailbox, or look at its queue again. */
+export type ShardCleanupAction = "purge" | "forget" | "kick";
+
+/** What a shard reports back about its endpoint. */
+export interface ShardStatus {
+	enabled: boolean;
+	disabledReason: string | null;
+	pausedAt: number | null;
+	pausedReason: string | null;
+	consecutiveFailures: number;
+	failingSince: number | null;
+	lastSuccessAt: number | null;
+	lastFailureAt: number | null;
+	failingNoticeAt: number | null;
+	/** Deliveries waiting in the shard. */
+	pending: number;
+	/** The shard's copy's `updated_at`: when it switched the endpoint off or paused it, if it did. */
+	updatedAt: number;
+}
+
+/** What the registry made of a shard's report. */
+export interface ShardStatusResult {
+	/** The whole report was taken (the row had not changed since the shard read it). */
+	applied: boolean;
+	/** The endpoint was switched off, or paused, by this report. */
+	disabled: boolean;
+	paused: boolean;
+}
+
+/** An event waiting in the registry to be handed to a shard. */
+export interface OutboxRow {
+	id: number;
+	endpointId: string;
+	eventId: string;
+	type: WebhookEventType;
+	mailbox: string;
+	payload: string;
+	createdAt: number;
+	attempts: number;
+	/** Sent to the shard before: it may hold it. */
+	offered: boolean;
+}
+
+/** An event as handed to a shard. */
+export interface ForwardedEvent {
+	eventId: string;
+	type: WebhookEventType;
+	mailbox: string;
+	payload: string;
+	createdAt: number;
+}
+
 /** Whether an endpoint's mailbox filter covers this event. */
 function endpointCovers(endpoint: WebhookEndpoint, mailbox: string, deliveredTo: string | null): boolean {
 	if (endpoint.mailboxes === null) return true;
@@ -358,10 +468,16 @@ function endpointCovers(endpoint: WebhookEndpoint, mailbox: string, deliveredTo:
 export interface WebhookStoreOptions {
 	/** Source of retry jitter, [0, 1). Tests pin it. */
 	random?: () => number;
+	/**
+	 * Prefix of new delivery ids. A shard's ids name its endpoint
+	 * (`whd_<endpoint>_<uuid>`), so the registry can find one by id alone.
+	 */
+	deliveryPrefix?: string;
 }
 
 export class WebhookStore {
 	private readonly random: () => number;
+	private readonly deliveryPrefix: string;
 
 	constructor(
 		private readonly sql: WebhookSql,
@@ -369,6 +485,7 @@ export class WebhookStore {
 		options: WebhookStoreOptions = {},
 	) {
 		this.random = options.random ?? Math.random;
+		this.deliveryPrefix = options.deliveryPrefix ?? "whd";
 		this.migrate();
 	}
 
@@ -443,7 +560,7 @@ export class WebhookStore {
 				patch.mailboxes !== undefined && JSON.stringify(sorted(patch.mailboxes)) !== JSON.stringify(sorted(current.mailboxes));
 			this.sql.exec(
 				`UPDATE webhook_endpoints
-				    SET name = ?, url = ?, events = ?, mailboxes = ?, enabled = ?,
+				    SET rev = rev + 1, name = ?, url = ?, events = ?, mailboxes = ?, enabled = ?,
 				        disabled_reason = CASE WHEN ? = 1 THEN NULL ELSE disabled_reason END,
 				        consecutive_failures = CASE WHEN ? = 1 THEN 0 ELSE consecutive_failures END,
 				        failing_since = CASE WHEN ? = 1 THEN NULL ELSE failing_since END,
@@ -493,7 +610,7 @@ export class WebhookStore {
 	pauseEndpoint(id: string, reason: string, now: number): boolean {
 		const rows = this.sql
 			.exec(
-				`UPDATE webhook_endpoints SET paused_at = ?, paused_reason = ?, updated_at = ?
+				`UPDATE webhook_endpoints SET rev = rev + 1, paused_at = ?, paused_reason = ?, updated_at = ?
 				  WHERE id = ? AND paused_at IS NULL RETURNING id`,
 				now,
 				reason,
@@ -516,7 +633,7 @@ export class WebhookStore {
 		const updated = this.sql
 			.exec(
 				`UPDATE webhook_endpoints
-				    SET created_by = ?, created_by_kind = ?, paused_at = NULL, paused_reason = NULL, updated_at = ?
+				    SET rev = rev + 1, created_by = ?, created_by_kind = ?, paused_at = NULL, paused_reason = NULL, updated_at = ?
 				  WHERE id = ? RETURNING id`,
 				owner.id,
 				owner.kind,
@@ -528,7 +645,7 @@ export class WebhookStore {
 	}
 
 	rotateSecret(id: string, secret: string, now: number): WebhookEndpoint | null {
-		this.sql.exec(`UPDATE webhook_endpoints SET secret = ?, updated_at = ? WHERE id = ?`, secret, now, id);
+		this.sql.exec(`UPDATE webhook_endpoints SET rev = rev + 1, secret = ?, updated_at = ? WHERE id = ?`, secret, now, id);
 		return this.getEndpoint(id);
 	}
 
@@ -549,6 +666,7 @@ export class WebhookStore {
 		);
 		this.sql.exec(`DELETE FROM webhook_deliveries WHERE endpoint_id = ?`, id);
 		this.sql.exec(`DELETE FROM webhook_event_dedup WHERE endpoint_id = ?`, id);
+		this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE endpoint_id = ?`, id);
 		this.sql.exec(`DELETE FROM webhook_endpoints WHERE id = ?`, id);
 	}
 
@@ -583,7 +701,7 @@ export class WebhookStore {
 					deleted.push(endpoint.id);
 				} else {
 					this.sql.exec(
-						`UPDATE webhook_endpoints SET mailboxes = ?, updated_at = ? WHERE id = ?`,
+						`UPDATE webhook_endpoints SET rev = rev + 1, mailboxes = ?, updated_at = ? WHERE id = ?`,
 						JSON.stringify(rest),
 						now,
 						endpoint.id,
@@ -597,6 +715,7 @@ export class WebhookStore {
 				address,
 			);
 			this.sql.exec(`DELETE FROM webhook_deliveries WHERE mailbox = ?`, address);
+			this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE mailbox = ?`, address);
 			return { deleted, updated };
 		});
 	}
@@ -611,6 +730,12 @@ export class WebhookStore {
 	 * still queues: its deliveries are held until it is adopted.
 	 */
 	enqueue(input: EnqueueInput): number {
+		const { legacy, forwarded } = this.enqueueDetailed(input);
+		return legacy + forwarded;
+	}
+
+	/** As {@link enqueue}, split into deliveries queued here and events waiting for a shard. */
+	enqueueDetailed(input: EnqueueInput): { legacy: number; forwarded: number } {
 		const address = input.mailbox.toLowerCase();
 		const deliveredTo = input.deliveredTo ? input.deliveredTo.toLowerCase() : null;
 		return this.transaction(() => {
@@ -620,6 +745,7 @@ export class WebhookStore {
 				input.now,
 			);
 			let created = 0;
+			let forwarded = 0;
 			for (const endpoint of this.listEndpoints()) {
 				if (!endpoint.enabled || !endpoint.events.includes(input.type)) continue;
 				if (!endpointCovers(endpoint, address, deliveredTo)) continue;
@@ -640,12 +766,29 @@ export class WebhookStore {
 					input.eventId,
 				);
 				if (exists) continue;
+				if (endpoint.engine === "shard") {
+					// Sent by the endpoint's own shard: handed over from the outbox
+					// after this transaction, and kept here until the shard has it.
+					this.sql.exec(
+						`INSERT INTO webhook_shard_outbox (endpoint_id, event_id, event_type, mailbox, payload, created_at, next_at)
+						 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+						endpoint.id,
+						input.eventId,
+						input.type,
+						address,
+						input.payload,
+						input.now,
+						input.now,
+					);
+					forwarded += 1;
+					continue;
+				}
 				this.sql.exec(
 					`INSERT INTO webhook_deliveries
 						(id, endpoint_id, event_id, event_type, mailbox, payload, status, attempts,
 						 next_attempt_at, created_at, updated_at)
 					 VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
-					newId("whd"),
+					newId(this.deliveryPrefix),
 					endpoint.id,
 					input.eventId,
 					input.type,
@@ -657,14 +800,14 @@ export class WebhookStore {
 				);
 				created += 1;
 			}
-			return created;
+			return { legacy: created, forwarded };
 		});
 	}
 
 	/** A test delivery for one endpoint, regardless of its event list. */
 	createTestDelivery(endpointId: string, input: EnqueueInput): string | null {
 		if (!this.getEndpoint(endpointId)) return null;
-		const id = newId("whd");
+		const id = newId(this.deliveryPrefix);
 		this.sql.exec(
 			`INSERT INTO webhook_deliveries
 				(id, endpoint_id, event_id, event_type, mailbox, payload, status, attempts,
@@ -891,7 +1034,7 @@ export class WebhookStore {
 		if (health === "ok" || health === "answered") {
 			this.sql.exec(
 				`UPDATE webhook_endpoints
-				    SET consecutive_failures = 0, failing_since = NULL, failing_notice_at = NULL,
+				    SET rev = rev + 1, consecutive_failures = 0, failing_since = NULL, failing_notice_at = NULL,
 				        last_success_at = CASE WHEN ? = 1 THEN ? ELSE last_success_at END
 				  WHERE id = ?`,
 				health === "ok" ? 1 : 0,
@@ -902,7 +1045,7 @@ export class WebhookStore {
 		}
 		this.sql.exec(
 			`UPDATE webhook_endpoints
-			    SET consecutive_failures = consecutive_failures + 1,
+			    SET rev = rev + 1, consecutive_failures = consecutive_failures + 1,
 			        failing_since = COALESCE(failing_since, ?),
 			        last_failure_at = ?
 			  WHERE id = ?`,
@@ -924,7 +1067,7 @@ export class WebhookStore {
 					: null;
 		if (reason) {
 			this.sql.exec(
-				`UPDATE webhook_endpoints SET enabled = 0, disabled_reason = ?, updated_at = ? WHERE id = ?`,
+				`UPDATE webhook_endpoints SET rev = rev + 1, enabled = 0, disabled_reason = ?, updated_at = ? WHERE id = ?`,
 				reason,
 				now,
 				endpointId,
@@ -934,7 +1077,7 @@ export class WebhookStore {
 		}
 		// Told once per streak, once it has lasted an hour.
 		if (failingSince !== null && row.failing_notice_at == null && now - failingSince >= WEBHOOK_FAILING_NOTICE_AFTER_MS) {
-			this.sql.exec(`UPDATE webhook_endpoints SET failing_notice_at = ? WHERE id = ?`, now, endpointId);
+			this.sql.exec(`UPDATE webhook_endpoints SET rev = rev + 1, failing_notice_at = ? WHERE id = ?`, now, endpointId);
 			return "failing";
 		}
 		return null;
@@ -947,7 +1090,7 @@ export class WebhookStore {
 	 */
 	clearFailingNotice(endpointId: string, noticeAt: number): void {
 		this.sql.exec(
-			`UPDATE webhook_endpoints SET failing_notice_at = NULL WHERE id = ? AND failing_notice_at = ?`,
+			`UPDATE webhook_endpoints SET rev = rev + 1, failing_notice_at = NULL WHERE id = ? AND failing_notice_at = ?`,
 			endpointId,
 			noticeAt,
 		);
@@ -1030,6 +1173,468 @@ export class WebhookStore {
 			out.set(String(row.delivery_id), list);
 		}
 		return out;
+	}
+
+	// ── Delivery shards: the registry's side (./webhook-shard.ts) ──
+
+	/** The endpoint's whole row, secret included, for its shard. Never leaves the Durable Objects. */
+	exportEndpointRow(id: string): Record<string, unknown> | null {
+		const row = this.one(`SELECT * FROM webhook_endpoints WHERE id = ?`, id);
+		return row ? { ...row } : null;
+	}
+
+	/**
+	 * A shard's report of what its sends did to the endpoint (failure streak,
+	 * switched off, paused). Taken whole when the row has not changed since the
+	 * shard read it (`rev`). Otherwise only a switch-off or pause it made is
+	 * taken, and only if nobody changed the endpoint's settings after it made
+	 * it (`updated_at`): a person's later change, such as turning it back on or
+	 * adopting it, wins, and the shard reads it before its next send.
+	 */
+	applyShardStatus(id: string, rev: number, status: ShardStatus): ShardStatusResult {
+		return this.transaction(() => {
+			const updated = this.sql
+				.exec(
+					`UPDATE webhook_endpoints
+					    SET enabled = ?, disabled_reason = ?, paused_at = ?, paused_reason = ?,
+					        consecutive_failures = ?, failing_since = ?, last_success_at = ?, last_failure_at = ?,
+					        failing_notice_at = ?, shard_pending = ?
+					  WHERE id = ? AND rev = ? RETURNING id`,
+					status.enabled ? 1 : 0,
+					status.disabledReason,
+					status.pausedAt,
+					status.pausedReason,
+					status.consecutiveFailures,
+					status.failingSince,
+					status.lastSuccessAt,
+					status.lastFailureAt,
+					status.failingNoticeAt,
+					status.pending,
+					id,
+					rev,
+				)
+				.toArray();
+			if (updated.length > 0) {
+				if (!status.enabled) this.dropForDisabled(id, status.disabledReason ?? "Endpoint disabled", status.updatedAt);
+				return { applied: true, disabled: !status.enabled, paused: status.pausedAt !== null };
+			}
+			// The count of waiting deliveries is the shard's alone: keep it current either way.
+			this.sql.exec(`UPDATE webhook_endpoints SET shard_pending = ? WHERE id = ?`, status.pending, id);
+			// The row moved on (a leftover legacy attempt, a rename). A switch-off or
+			// pause the shard made still stands, unless a person changed the endpoint
+			// since: they may have just turned it back on or adopted it.
+			const row = this.one(`SELECT enabled, paused_at, updated_at FROM webhook_endpoints WHERE id = ?`, id);
+			if (!row || Number(row.updated_at) > status.updatedAt) return { applied: false, disabled: false, paused: false };
+			let disabled = false;
+			let paused = false;
+			if (!status.enabled && Number(row.enabled) === 1) {
+				this.sql.exec(
+					`UPDATE webhook_endpoints SET rev = rev + 1, enabled = 0, disabled_reason = ?, updated_at = ? WHERE id = ?`,
+					status.disabledReason,
+					status.updatedAt,
+					id,
+				);
+				this.dropForDisabled(id, status.disabledReason ?? "Endpoint disabled", status.updatedAt);
+				disabled = true;
+			}
+			if (status.pausedAt !== null && row.paused_at == null) {
+				this.sql.exec(
+					`UPDATE webhook_endpoints SET rev = rev + 1, paused_at = ?, paused_reason = ?, updated_at = ? WHERE id = ?`,
+					status.pausedAt,
+					status.pausedReason,
+					status.updatedAt,
+					id,
+				);
+				paused = true;
+			}
+			return { applied: false, disabled, paused };
+		});
+	}
+
+	/** Switched off: this object's queue for it is failed, and nothing waits to be handed over. */
+	private dropForDisabled(id: string, reason: string, now: number): void {
+		this.abandonQueued(id, reason, now);
+		this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE endpoint_id = ?`, id);
+	}
+
+	/** A shard's count of waiting deliveries, when it cannot report the rest (licence locked). */
+	noteShardPending(id: string, pending: number): void {
+		this.sql.exec(`UPDATE webhook_endpoints SET shard_pending = ? WHERE id = ?`, pending, id);
+	}
+
+	/** Switch an endpoint's engine. Not a change to its settings, so `rev` stays. */
+	setEngine(id: string, engine: WebhookEngine, opts: { holdUntil?: number | null; note?: string | null } = {}): void {
+		this.sql.exec(
+			`UPDATE webhook_endpoints
+			    SET engine = ?, shard_used = CASE WHEN ? = 'shard' THEN 1 ELSE shard_used END,
+			        engine_hold_until = ?, engine_note = ?
+			  WHERE id = ?`,
+			engine,
+			engine,
+			opts.holdUntil ?? null,
+			opts.note ?? null,
+			id,
+		);
+	}
+
+	/** The next endpoint to move to a shard: oldest first, not held back after a fall back. */
+	nextEndpointToShard(now: number): string | null {
+		const row = this.one(
+			`SELECT id FROM webhook_endpoints
+			  WHERE engine = 'legacy' AND (engine_hold_until IS NULL OR engine_hold_until <= ?)
+			  ORDER BY created_at ASC LIMIT 1`,
+			now,
+		);
+		return row ? String(row.id) : null;
+	}
+
+	/** When a held-back endpoint may be tried again, or null. */
+	nextEngineHoldAt(): number | null {
+		const row = this.one(`SELECT MIN(engine_hold_until) AS at FROM webhook_endpoints WHERE engine = 'legacy' AND engine_hold_until IS NOT NULL`);
+		return row?.at == null ? null : Number(row.at);
+	}
+
+	engineSummary(): { legacy: number; shard: number; shardPending: number; legacyPending: number; handingOver: number } {
+		const e = this.one(
+			`SELECT SUM(CASE WHEN engine = 'shard' THEN 0 ELSE 1 END) AS legacy,
+			        SUM(CASE WHEN engine = 'shard' THEN 1 ELSE 0 END) AS shard,
+			        SUM(CASE WHEN shard_used = 1 THEN shard_pending ELSE 0 END) AS sp
+			   FROM webhook_endpoints`,
+		);
+		const lp = this.one(`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE status IN ('pending', 'retrying')`);
+		const ob = this.one(`SELECT COUNT(*) AS n FROM webhook_shard_outbox`);
+		return {
+			legacy: Number(e?.legacy ?? 0),
+			shard: Number(e?.shard ?? 0),
+			shardPending: Number(e?.sp ?? 0),
+			legacyPending: Number(lp?.n ?? 0),
+			handingOver: Number(ob?.n ?? 0),
+		};
+	}
+
+	/** Endpoints whose shard has been used: it may hold deliveries or a log. */
+	shardEndpointIds(): string[] {
+		return this.sql
+			.exec(`SELECT id FROM webhook_endpoints WHERE shard_used = 1 ORDER BY created_at ASC`)
+			.toArray()
+			.map((r) => String(r.id));
+	}
+
+	/** Deliveries waiting (pending or retrying), whatever the endpoint's state: a shard's backstop. */
+	pendingCount(): number {
+		return Number(this.one(`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE status IN ('pending', 'retrying')`)?.n ?? 0);
+	}
+
+	/** Whether the endpoint ever used a shard (its log and queue may live there). */
+	shardUsed(id: string): boolean {
+		return Number(this.one(`SELECT shard_used FROM webhook_endpoints WHERE id = ?`, id)?.shard_used ?? 0) === 1;
+	}
+
+	/** Outbox rows due now, grouped by endpoint: at most `maxEndpoints`, `perEndpoint` each. */
+	outboxDue(now: number, maxEndpoints: number, perEndpoint: number, leaseMs: number): Map<string, OutboxRow[]> {
+		return this.transaction(() => this.claimOutbox(now, maxEndpoints, perEndpoint, leaseMs));
+	}
+
+	private claimOutbox(now: number, maxEndpoints: number, perEndpoint: number, leaseMs: number): Map<string, OutboxRow[]> {
+		const free = `(lease_until IS NULL OR lease_until <= ?)`;
+		const endpoints = this.sql
+			.exec(
+				`SELECT endpoint_id, MIN(next_at) AS at FROM webhook_shard_outbox
+				  WHERE next_at <= ? AND ${free}
+				  GROUP BY endpoint_id ORDER BY at ASC LIMIT ?`,
+				now,
+				now,
+				maxEndpoints,
+			)
+			.toArray()
+			.map((r) => String(r.endpoint_id));
+		const out = new Map<string, OutboxRow[]>();
+		for (const endpointId of endpoints) {
+			const rows = this.sql
+				.exec(
+					`UPDATE webhook_shard_outbox SET lease_until = ?
+					  WHERE id IN (SELECT id FROM webhook_shard_outbox
+					                WHERE endpoint_id = ? AND next_at <= ? AND ${free} ORDER BY id ASC LIMIT ?)
+					 RETURNING *`,
+					now + leaseMs,
+					endpointId,
+					now,
+					now,
+					perEndpoint,
+				)
+				.toArray()
+				.sort((a, b) => Number(a.id) - Number(b.id))
+				.map((r) => ({
+					id: Number(r.id),
+					endpointId: String(r.endpoint_id),
+					eventId: String(r.event_id),
+					type: String(r.event_type) as WebhookEventType,
+					mailbox: String(r.mailbox),
+					payload: String(r.payload),
+					createdAt: Number(r.created_at),
+					attempts: Number(r.attempts),
+					offered: Number(r.offered) === 1,
+				}));
+			if (rows.length > 0) out.set(endpointId, rows);
+		}
+		return out;
+	}
+
+	/** About to be sent to the shard: from now on it may hold them. */
+	outboxMarkOffered(ids: number[]): void {
+		if (ids.length === 0) return;
+		this.sql.exec(`UPDATE webhook_shard_outbox SET offered = 1 WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+	}
+
+	/** The shard has these: drop them. */
+	outboxAck(ids: number[]): void {
+		if (ids.length === 0) return;
+		this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+	}
+
+	/** The hand-over failed: try these again at `until`. */
+	outboxDefer(ids: number[], until: number): void {
+		if (ids.length === 0) return;
+		this.sql.exec(
+			`UPDATE webhook_shard_outbox SET attempts = attempts + 1, next_at = ?, lease_until = NULL WHERE id IN (SELECT value FROM json_each(?))`,
+			until,
+			JSON.stringify(ids),
+		);
+	}
+
+	/**
+	 * Queue an endpoint's waiting hand-overs here instead, as ordinary
+	 * deliveries. With `ids`, exactly those (the caller holds their lease: a
+	 * shard that cannot be reached). Without, only rows never offered to a
+	 * shard and not leased (a switch back to legacy). Returns how many were queued.
+	 */
+	outboxToLegacy(endpointId: string, now: number, ids?: number[]): number {
+		return this.transaction(() => {
+			// Rows another hand-over holds are left to it: it decides when it returns.
+			const rows = (
+				ids
+					? this.sql.exec(
+							`SELECT * FROM webhook_shard_outbox WHERE endpoint_id = ? AND id IN (SELECT value FROM json_each(?)) ORDER BY id ASC`,
+							endpointId,
+							JSON.stringify(ids),
+						)
+					: // Only rows never offered to a shard: an offer that failed may still
+						// have reached it (its answer lost), and the shard sends what it has,
+						// so those keep going to the shard until the fall back takes them.
+						this.sql.exec(
+							`SELECT * FROM webhook_shard_outbox
+							  WHERE endpoint_id = ? AND offered = 0 AND (lease_until IS NULL OR lease_until <= ?) ORDER BY id ASC`,
+							endpointId,
+							now,
+						)
+			).toArray();
+			let queued = 0;
+			for (const r of rows) {
+				const inserted = this.sql
+					.exec(
+						`INSERT INTO webhook_deliveries
+							(id, endpoint_id, event_id, event_type, mailbox, payload, status, attempts,
+							 next_attempt_at, created_at, updated_at)
+						 VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+						 ON CONFLICT(endpoint_id, event_id) DO NOTHING RETURNING id`,
+						newId(this.deliveryPrefix),
+						endpointId,
+						r.event_id,
+						r.event_type,
+						r.mailbox,
+						r.payload,
+						now,
+						Number(r.created_at),
+						now,
+					)
+					.toArray();
+				queued += inserted.length;
+			}
+			this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(rows.map((r) => Number(r.id))));
+			return queued;
+		});
+	}
+
+	/** Switched off: events not yet handed over are dropped, as queued ones are failed. */
+	outboxDiscard(endpointId: string): void {
+		this.sql.exec(`DELETE FROM webhook_shard_outbox WHERE endpoint_id = ?`, endpointId);
+	}
+
+	/** How many hand-overs wait for this endpoint, offered to its shard before or not. */
+	outboxCounts(endpointId: string): { offered: number; fresh: number } {
+		const row = this.one(
+			`SELECT SUM(CASE WHEN offered = 1 THEN 1 ELSE 0 END) AS offered, SUM(CASE WHEN offered = 0 THEN 1 ELSE 0 END) AS fresh
+			   FROM webhook_shard_outbox WHERE endpoint_id = ?`,
+			endpointId,
+		);
+		return { offered: Number(row?.offered ?? 0), fresh: Number(row?.fresh ?? 0) };
+	}
+
+	/** When the oldest hand-over for this endpoint was queued, or null. */
+	outboxOldest(endpointId: string): number | null {
+		const row = this.one(`SELECT MIN(created_at) AS at FROM webhook_shard_outbox WHERE endpoint_id = ?`, endpointId);
+		return row?.at == null ? null : Number(row.at);
+	}
+
+	outboxNextAt(): number | null {
+		const row = this.one(`SELECT MIN(MAX(next_at, COALESCE(lease_until, 0))) AS at FROM webhook_shard_outbox`);
+		return row?.at == null ? null : Number(row.at);
+	}
+
+	/** Something a shard must still do (purge itself, forget a mailbox), retried until it answers. */
+	addShardCleanup(endpointId: string, action: ShardCleanupAction, arg: string | null, now: number): void {
+		this.sql.exec(
+			`INSERT INTO webhook_shard_cleanup (endpoint_id, action, arg, next_at) VALUES (?, ?, ?, ?)`,
+			endpointId,
+			action,
+			arg,
+			now,
+		);
+	}
+
+	shardCleanupDue(now: number, limit: number): { id: number; endpointId: string; action: ShardCleanupAction; arg: string | null; attempts: number }[] {
+		return this.sql
+			.exec(`SELECT * FROM webhook_shard_cleanup WHERE next_at <= ? ORDER BY next_at ASC LIMIT ?`, now, limit)
+			.toArray()
+			.map((r) => ({
+				id: Number(r.id),
+				endpointId: String(r.endpoint_id),
+				action: (r.action === "forget" || r.action === "kick" ? r.action : "purge") as ShardCleanupAction,
+				arg: r.arg == null ? null : String(r.arg),
+				attempts: Number(r.attempts),
+			}));
+	}
+
+	shardCleanupDone(id: number): void {
+		this.sql.exec(`DELETE FROM webhook_shard_cleanup WHERE id = ?`, id);
+	}
+
+	shardCleanupDefer(id: number, until: number): void {
+		this.sql.exec(`UPDATE webhook_shard_cleanup SET attempts = attempts + 1, next_at = ? WHERE id = ?`, until, id);
+	}
+
+	shardCleanupNextAt(): number | null {
+		const row = this.one(`SELECT MIN(next_at) AS at FROM webhook_shard_cleanup`);
+		return row?.at == null ? null : Number(row.at);
+	}
+
+	// ── Delivery shards: the shard's side ──────────────────────────
+
+	/**
+	 * Take the registry's row as this shard's copy, read before every pass. A
+	 * switch-off or pause made since the last copy applies here as it would in
+	 * the registry: queued deliveries are failed, or claims given back.
+	 */
+	upsertEndpointRow(row: Record<string, unknown>): void {
+		const id = String(row.id);
+		this.transaction(() => {
+			const before = this.one(`SELECT enabled, paused_at FROM webhook_endpoints WHERE id = ?`, id);
+			const columns = new Set(
+				this.sql.exec(`SELECT name FROM pragma_table_info('webhook_endpoints')`).toArray().map((r) => String(r.name)),
+			);
+			const keys = Object.keys(row).filter((k) => columns.has(k));
+			this.sql.exec(
+				`INSERT OR REPLACE INTO webhook_endpoints (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`,
+				...keys.map((k) => row[k] as never),
+			);
+			const now = Date.now();
+			// Switched off: nothing queued here goes out, also what arrived since
+			// this copy last saw it switched off (it must not wait for a re-enable).
+			if (Number(row.enabled) !== 1) {
+				this.abandonQueued(id, row.disabled_reason == null ? "Endpoint disabled" : String(row.disabled_reason), now);
+			}
+			if (before && before.paused_at == null && row.paused_at != null) {
+				this.sql.exec(
+					`UPDATE webhook_deliveries SET lease_until = NULL WHERE endpoint_id = ? AND status IN ('pending', 'retrying')`,
+					id,
+				);
+			}
+		});
+	}
+
+	/**
+	 * Events the registry handed over: queued as deliveries. One per event
+	 * (the unique index), so a repeated hand-over is harmless.
+	 */
+	insertForwarded(endpointId: string, items: ForwardedEvent[], now: number): number {
+		return this.transaction(() => {
+			// No check of this shard's copy of the endpoint here: the registry, which
+			// owns it, queued these for an enabled endpoint, and the next pass reads
+			// it again before anything is sent.
+			this.sql.exec(
+				`DELETE FROM webhook_event_dedup WHERE rowid IN
+					(SELECT rowid FROM webhook_event_dedup WHERE expires_at < ? LIMIT 200)`,
+				now,
+			);
+			let queued = 0;
+			for (const item of items) {
+				// Remembered 14 days, as in the registry: a repeated hand-over after
+				// the delivery row was pruned from the log is still not sent again.
+				const fresh = this.sql
+					.exec(
+						`INSERT INTO webhook_event_dedup (endpoint_id, event_id, expires_at) VALUES (?, ?, ?)
+						 ON CONFLICT(endpoint_id, event_id) DO NOTHING RETURNING endpoint_id`,
+						endpointId,
+						item.eventId,
+						now + WEBHOOK_EVENT_DEDUP_MS,
+					)
+					.toArray();
+				if (fresh.length === 0) continue;
+				queued += this.sql
+					.exec(
+						`INSERT INTO webhook_deliveries
+							(id, endpoint_id, event_id, event_type, mailbox, payload, status, attempts,
+							 next_attempt_at, created_at, updated_at)
+						 VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+						 ON CONFLICT(endpoint_id, event_id) DO NOTHING RETURNING id`,
+						newId(this.deliveryPrefix),
+						endpointId,
+						item.eventId,
+						item.type,
+						item.mailbox.toLowerCase(),
+						item.payload,
+						now,
+						item.createdAt,
+						now,
+					)
+					.toArray().length;
+			}
+			return queued;
+		});
+	}
+
+	/** What the shard's sends did to the endpoint, for the registry. */
+	shardStatus(id: string): ShardStatus | null {
+		const row = this.one(`SELECT * FROM webhook_endpoints WHERE id = ?`, id);
+		if (!row) return null;
+		const pending = this.one(
+			`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE endpoint_id = ? AND status IN ('pending', 'retrying')`,
+			id,
+		);
+		const num = (v: unknown) => (v == null ? null : Number(v));
+		return {
+			enabled: Number(row.enabled) === 1,
+			disabledReason: row.disabled_reason ?? null,
+			pausedAt: num(row.paused_at),
+			pausedReason: row.paused_reason ?? null,
+			consecutiveFailures: Number(row.consecutive_failures ?? 0),
+			failingSince: num(row.failing_since),
+			lastSuccessAt: num(row.last_success_at),
+			lastFailureAt: num(row.last_failure_at),
+			failingNoticeAt: num(row.failing_notice_at),
+			pending: Number(pending?.n ?? 0),
+			updatedAt: Number(row.updated_at),
+		};
+	}
+
+	/** A deleted mailbox's queued and logged deliveries (the rest of `forgetMailbox`). */
+	forgetMailboxDeliveries(mailbox: string): void {
+		const address = mailbox.toLowerCase();
+		this.sql.exec(
+			`DELETE FROM webhook_attempts WHERE delivery_id IN (SELECT id FROM webhook_deliveries WHERE mailbox = ?)`,
+			address,
+		);
+		this.sql.exec(`DELETE FROM webhook_deliveries WHERE mailbox = ?`, address);
 	}
 
 	/** When the alarm should next fire, or null when nothing is queued. */

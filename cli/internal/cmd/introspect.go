@@ -356,7 +356,7 @@ var flagEnums = map[string][]string{
 	"sort":          {"date", "subject", "sender", "recipient", "read", "starred", "priority"},
 	"threaded-mode": {"reply", "forward"},
 	"match":         {"all", "any"},
-	"when":          {"received", "reply_received"},
+	"when":          {"received", "reply_received", "sent", "bounced", "opened", "followup_due"},
 	"wire":          {"anthropic", "openai"},
 	"auth":          {"bearer", "x-api-key", "api-key", "custom", "none"},
 	"fallback":      {"on", "off"},
@@ -393,6 +393,7 @@ func schemaEnums() map[string][]string {
 		"dns_check_statuses":      {"pass", "warn", "fail"},
 		"provision_steps":         {"zone", "routing", "catch_all", "sending", "sending_dns"},
 		"provision_step_statuses": {"ok", "skipped", "warn", "error"},
+		"adapter_types":           api.AdapterTypes,
 	}
 }
 

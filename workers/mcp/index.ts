@@ -133,6 +133,7 @@ import {
 	integrationsReady,
 	listManagedConnections,
 	loadManagedConnection,
+	pairConnection,
 	testConnection,
 } from "../lib/connections-service";
 import { ADAPTERS, ADAPTER_TYPES, type AdapterType } from "../../shared/adapters";
@@ -2186,7 +2187,9 @@ export class EmailMCP extends McpAgent<Env> {
 				trigger: z
 					.enum(RULE_TRIGGERS as unknown as [string, ...string[]])
 					.default("received")
-					.describe("received: any new mail (default); reply_received: only replies to mail this mailbox sent"),
+					.describe(
+						"received: any new mail (default); reply_received: only replies to mail this mailbox sent; sent, bounced, opened (first open), followup_due: events on mail this mailbox sent, which can only notify",
+					),
 				match_type: z.enum(["all", "any"]).default("all").describe("all: every condition must match (default); any: one is enough"),
 				conditions: z.array(ruleCondition).min(1).max(MAX_RULE_CLAUSES).describe("Conditions"),
 				unless: z.array(ruleCondition).max(MAX_RULE_UNLESS).optional().describe("Skip the rule when any of these matches"),
@@ -2914,6 +2917,24 @@ export class EmailMCP extends McpAgent<Env> {
 			},
 		);
 
+		this.server.tool(
+			"get_webhook_engine",
+			"Administrators: how webhooks are sent. target is shard (each endpoint its own queue, the default since 1.31.0) or legacy (the shared queue); pending and handingOver show deliveries still on their way. Changing it is in the app's API and CLI (cloudmail webhook engine --set).",
+			{},
+			ANNOTATIONS.readOnly,
+			async (_args, extra) => {
+				const who = this.caller(extra);
+				if (!who.ok) return who.refusal;
+				const stub = webhookStub(env);
+				if (!stub) return mcpError("Webhooks are not configured on this deployment.");
+				if (!canManageWebhooks(who.principal)) return mcpError("Not permitted: you cannot manage webhooks.");
+				if (!isAdminFor(who.principal, "webhooks:manage") || who.principal.token?.mailboxes) {
+					return mcpError("Only an administrator can see how webhooks are sent (not with a mailbox-limited token).");
+				}
+				return mcpText({ engine: await stub.getEngine() });
+			},
+		);
+
 		// ── Integrations (adapters and connections) ────────────────
 		// Same authority as webhooks: canManageWebhooks for the whole area,
 		// canManageEndpoint for the mailboxes a connection covers, and an
@@ -2921,7 +2942,7 @@ export class EmailMCP extends McpAgent<Env> {
 		// and is never returned.
 		this.server.tool(
 			"list_adapters",
-			"List the integrations this deployment offers (Discord, and later Slack, Telegram and more) and which are installed. A rule notifies through a connection made with an installed adapter.",
+			"List the integrations this deployment offers (Discord, Slack, Telegram, Microsoft Teams, ntfy) and which are installed. A rule notifies through a connection made with an installed adapter.",
 			{},
 			ANNOTATIONS.readOnly,
 			async (_args, extra) => {
@@ -2972,12 +2993,12 @@ export class EmailMCP extends McpAgent<Env> {
 
 		this.server.tool(
 			"create_connection",
-			"Make a connection with an installed adapter. For Discord the secret is the channel's webhook URL (Channel settings, Integrations, Webhooks). It is sealed and never shown again. mailboxes lists the mailboxes whose rules may use it; null means every mailbox (administrators only). Confirm with the user before creating one.",
+			"Make a connection with an installed adapter. The secret is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat with pair_connection); Teams, the Workflows URL; ntfy, the topic URL. It is sealed and never shown again. mailboxes lists the mailboxes whose rules may use it; null means every mailbox (administrators only). Confirm with the user before creating one.",
 			{
 				adapter: z.enum(ADAPTER_TYPES as unknown as [string, ...string[]]).describe("Adapter type, from list_adapters"),
 				name: z.string().trim().min(1).max(100).describe("A name people will recognise, such as #support-alerts"),
 				mailboxes: z.array(z.string().min(3).max(320)).min(1).max(100).nullable().describe("Mailboxes whose rules may notify it, or null for all"),
-				secret: z.string().min(1).max(2000).describe("The adapter's credential, for Discord the channel webhook URL"),
+				secret: z.string().min(1).max(2000).describe("The adapter's credential (see the tool description)"),
 			},
 			ANNOTATIONS.write,
 			async ({ adapter, name, mailboxes, secret }, extra) => {
@@ -2992,6 +3013,26 @@ export class EmailMCP extends McpAgent<Env> {
 					(p) => this.ctx.waitUntil(p),
 				);
 				return created.ok ? mcpText({ connection: created.connection }) : mcpError(created.error);
+			},
+		);
+
+		this.server.tool(
+			"pair_connection",
+			"Telegram only: list the chats that messaged the bot lately, or pair one by chatId. A Telegram connection sends nothing until a chat is paired. Ask the user to message the bot first, then confirm which chat to pair.",
+			{
+				connectionId: z.string().max(40).describe("Connection id (con_...), from list_connections"),
+				chatId: z.string().max(40).optional().describe("The chat to pair, from a previous call's list; omit to only list"),
+			},
+			ANNOTATIONS.outboundCall,
+			async ({ connectionId, chatId }, extra) => {
+				const who = this.caller(extra);
+				if (!who.ok) return who.refusal;
+				if (!integrationsReady(env)) return mcpError("Integrations are not set up on this deployment.");
+				if (!canManageWebhooks(who.principal)) return mcpError("Not permitted: you cannot manage integrations.");
+				const connection = await loadManagedConnection(env, who.principal, connectionId);
+				if (!connection) return mcpError(`Connection "${connectionId}" not found. Use list_connections to see yours.`);
+				const paired = await pairConnection(env, who.principal, connection, chatId, (p) => this.ctx.waitUntil(p));
+				return paired.ok ? mcpText({ chats: paired.chats, connection: paired.connection }) : mcpError(paired.error);
 			},
 		);
 

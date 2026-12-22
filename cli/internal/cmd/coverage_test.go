@@ -276,6 +276,7 @@ var operationCommands = map[string]string{
 	"listConnectionDeliveries": "connection deliveries",
 	"retryConnectionDelivery":  "connection retry",
 	"adoptConnection":          "connection adopt",
+	"pairConnection":           "connection pair",
 
 	// Forward addresses
 	"listForwardAddresses": "forward-address list",
@@ -374,6 +375,8 @@ var operationCommands = map[string]string{
 	"listWebhookDeliveries": "webhook deliveries",
 	"retryWebhookDelivery":  "webhook retry",
 	"listWebhookEvents":     "webhook events",
+	"getWebhookEngine":      "webhook engine",
+	"setWebhookEngine":      "webhook engine",
 }
 
 // operationExclusions are operations the CLI deliberately has no command for.

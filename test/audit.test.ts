@@ -425,7 +425,7 @@ describe("listAuditKeysForMailbox", () => {
 // -- Through real requests -----------------------------------------
 
 /** The API app behind a stand-in for the Access middleware. */
-function buildApp(options: { identity?: string; grants?: Record<string, unknown> } = {}) {
+function buildApp(options: { identity?: string; grants?: Record<string, unknown>; mailbox?: Record<string, unknown> } = {}) {
 	const bucket = fakeBucket({
 		[`mailboxes/${SUPPORT}.json`]: { fromName: "Support" },
 		[`mailboxes/${SALES}.json`]: { fromName: "Sales" },
@@ -458,6 +458,7 @@ function buildApp(options: { identity?: string; grants?: Record<string, unknown>
 				async requestForwardAddress(address: string) {
 					return { address, token: null, status: "pending" };
 				},
+				...options.mailbox,
 			}),
 		},
 	} as unknown as Env;
@@ -560,6 +561,102 @@ describe("recording through real requests", () => {
 		const entry = storedEntries(bucket).find((e) => e.action === "mailbox.settings")!;
 		expect(entry.mailboxId).toBe(SUPPORT);
 		expect(entry.detail?.forwardingEnabled).toBe(true);
+	});
+
+	it("tells the mailbox's people about a kept forward on a save that leaves it on, after the write", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const calls: { check: unknown[][]; settle: boolean[]; storedFirst: boolean[] } = { check: [], settle: [], storedFirst: [] };
+		const { request, bucket } = buildApp({
+			identity: ADMIN,
+			grants: { [`mailboxes/${SUPPORT}.json`]: { fromName: "Support", forwarding: { enabled: true, email: "old@example.com" } } },
+			mailbox: {
+				async checkSettingsForward(...args: unknown[]) {
+					calls.check.push(args);
+					return { verified: true, grandfathered: "old@example.com" };
+				},
+				async settleGrandfatherNotice(delivered: boolean) {
+					const stored = JSON.parse(bucket._store.get(`mailboxes/${SUPPORT}.json`) as string);
+					calls.storedFirst.push(stored.fromName === "Support desk");
+					calls.settle.push(delivered);
+				},
+			},
+		});
+
+		const res = await request(`/api/v1/mailboxes/${SUPPORT}`, { method: "PUT", body: JSON.stringify({ settings: { fromName: "Support desk" } }) });
+		expect(res.status).toBe(200);
+		expect(calls.check).toEqual([["old@example.com", "old@example.com"]]);
+		// Nobody could be reached in this stand-in, so the claim is left for a retry; and it ran after the save.
+		expect(calls.settle).toEqual([false]);
+		expect(calls.storedFirst).toEqual([true]);
+	});
+
+	it("does not ask about the kept forward when forwarding is off and unchanged", async () => {
+		const check: unknown[][] = [];
+		const { request } = buildApp({
+			identity: ADMIN,
+			grants: { [`mailboxes/${SUPPORT}.json`]: { fromName: "Support", forwarding: { enabled: false, email: "old@example.com" } } },
+			mailbox: {
+				async checkSettingsForward(...args: unknown[]) {
+					check.push(args);
+					return { verified: true, grandfathered: null };
+				},
+			},
+		});
+		const res = await request(`/api/v1/mailboxes/${SUPPORT}`, { method: "PUT", body: JSON.stringify({ settings: { fromName: "Support desk" } }) });
+		expect(res.status).toBe(200);
+		expect(check).toEqual([]);
+	});
+
+	it("refuses an event rule that would do more than notify with a 422, before the mailbox is asked", async () => {
+		const created: unknown[] = [];
+		const { request } = buildApp({
+			identity: ADMIN,
+			mailbox: {
+				async createRule(input: unknown) {
+					created.push(input);
+					return { id: "r1" };
+				},
+			},
+		});
+		const res = await request(`/api/v1/mailboxes/${SUPPORT}/rules`, {
+			method: "POST",
+			body: JSON.stringify({ name: "x", trigger: "sent", conditions: [{ field: "subject", operator: "contains", value: "x" }], actions: [{ type: "apply_label", value: "x" }] }),
+		});
+		expect(res.status).toBe(422);
+		expect(((await res.json()) as { code: string }).code).toBe("event_rule_actions");
+		expect(created).toEqual([]);
+	});
+
+	it("reports a rule limit from the mailbox as a 422 though RPC dropped the error's name", async () => {
+		const { request } = buildApp({
+			identity: ADMIN,
+			mailbox: {
+				async createRule() {
+					// What arrives over Durable Object RPC: the message, not the class or name.
+					throw new Error("A mailbox may have at most 100 rules");
+				},
+			},
+		});
+		const res = await request(`/api/v1/mailboxes/${SUPPORT}/rules`, {
+			method: "POST",
+			body: JSON.stringify({ name: "x", conditions: [{ field: "subject", operator: "contains", value: "x" }], actions: [{ type: "mark_read" }] }),
+		});
+		expect(res.status).toBe(422);
+	});
+
+	it("gives a trigger-only rule update refused in storage the event_rule_actions code", async () => {
+		const { request } = buildApp({
+			identity: ADMIN,
+			mailbox: {
+				async updateRule() {
+					// The stored rule archives; a new "sent" trigger with it is refused in storage (over RPC: message only).
+					throw new Error('A rule that runs when mail is sent, bounces, is opened or a follow-up comes due can only notify; "archive" is not allowed');
+				},
+			},
+		});
+		const res = await request(`/api/v1/mailboxes/${SUPPORT}/rules/r1`, { method: "PUT", body: JSON.stringify({ trigger: "sent" }) });
+		expect(res.status).toBe(422);
+		expect(((await res.json()) as { code?: string }).code).toBe("event_rule_actions");
 	});
 
 	it("does not put the forwarding address in the log", async () => {

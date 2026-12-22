@@ -80,14 +80,16 @@ import {
 	RULE_FIELDS,
 	RULE_OPERATORS,
 	RULE_TRIGGERS,
+	isEventTrigger,
 	validateAction,
 	validateCondition,
+	validateTriggerActions,
 	type Rule,
 	type RuleOutcome,
 } from "../shared/rules";
 import { FORWARDED_HEADER } from "../shared/forwarding";
 import { normalizeForwardAddress } from "../shared/forward-addresses";
-import { requestForwardConfirmation } from "./lib/forward-notice";
+import { notifyGrandfatheredForward, requestForwardConfirmation } from "./lib/forward-notice";
 import {
 	describeDsnFailure,
 	extractOriginalMessageId,
@@ -2144,22 +2146,41 @@ app.put("/api/v1/mailboxes/:mailboxId", async (c) => {
 	const previousTarget = normalizeForwardAddress(previous.forwarding?.email);
 	const nextTarget = normalizeForwardAddress(merged.forwarding?.email);
 	const mailboxStub = c.env.MAILBOX.get(c.env.MAILBOX.idFromName(mailboxId)) as unknown as {
-		checkSettingsForward(a: string | null): Promise<{ verified: boolean; grandfathered: string | null }>;
+		checkSettingsForward(a: string | null, active?: string | null): Promise<{ verified: boolean; grandfathered: string | null }>;
+		settleGrandfatherNotice(delivered: boolean): Promise<void>;
 		isForwardVerified(a: string): Promise<boolean>;
 		requestForwardAddress(a: string, by: string | null): Promise<{ address: string; token: string | null; status: string }>;
 	};
+	// Where mail will be forwarded after this save, as inbound mail decides it.
+	const activeTarget = merged.forwarding?.enabled ? nextTarget : null;
 	let needsConfirmation = false;
-	if (nextTarget && nextTarget !== previousTarget) {
-		// Keeps the old address working. The one-time notice about it waits for
-		// the owner's approval of its wording, so nothing is sent here yet.
-		await mailboxStub.checkSettingsForward(previousTarget);
+	let keptNotice: string | null = null;
+	const targetChanged = Boolean(nextTarget && nextTarget !== previousTarget);
+	if (targetChanged || activeTarget) {
+		// Keeps the old address working. The one-time notice is due only while
+		// the kept address is the active forward (unchanged, or moved back to it).
+		try {
+			keptNotice = (await mailboxStub.checkSettingsForward(previousTarget, activeTarget)).grandfathered;
+		} catch (e) {
+			// Changing the address must keep the old one first; an unchanged forward only checks for the notice.
+			if (targetChanged) throw e;
+			console.error(`Forward notice check failed for ${mailboxId}:`, (e as Error).message);
+		}
+	}
+	if (targetChanged && nextTarget) {
 		if (!(await mailboxStub.isForwardVerified(nextTarget))) {
+			// No notice is claimed here: a claim needs the active forward to be the kept, confirmed address.
 			if (!hasTokenScope(c.var.principal, "forwarding:manage")) return c.json(FORWARDING_SCOPE_ERROR, 403);
 			needsConfirmation = true;
 		}
 	}
 
 	await c.env.BUCKET.put(key, JSON.stringify(merged));
+	if (keptNotice) {
+		c.executionCtx.waitUntil(
+			notifyGrandfatheredForward(c.env, { mailbox: mailboxId, target: keptNotice }, (d) => mailboxStub.settleGrandfatherNotice(d)),
+		);
+	}
 
 	let forwardingAddress: { address: string; status: string; confirmation_error?: string } | null = null;
 	if (needsConfirmation && nextTarget) {
@@ -4000,15 +4021,27 @@ async function ruleTargetProblem(c: AppContext, actions: readonly { type: string
 	return null;
 }
 
+/**
+ * A storage-layer limit error. Over Durable Object RPC an error keeps its
+ * message but not its class or name, so the message is checked too.
+ */
+function isRuleLimitError(e: unknown): boolean {
+	const err = e as Error;
+	return err?.name === "RuleLimitError" || /can only notify|at most/i.test(err?.message ?? "");
+}
+
 app.post("/api/v1/mailboxes/:mailboxId/rules", async (c: AppContext) => {
 	const body = CreateRuleBody.parse(await c.req.json());
+	const pairing = validateTriggerActions(body.trigger as Parameters<typeof validateTriggerActions>[0], body.actions);
+	if (pairing) return c.json({ error: pairing, code: "event_rule_actions" }, 422);
 	const problem = await ruleTargetProblem(c, body.actions);
 	if (problem) return problem;
 	try {
 		return c.json(await c.var.mailboxStub.createRule(body as never), 201);
 	} catch (e) {
-		if ((e as Error).name === "RuleLimitError") {
-			return c.json({ error: (e as Error).message }, 422);
+		if (isRuleLimitError(e)) {
+			const pairing = /can only notify/i.test((e as Error).message ?? "");
+			return c.json({ error: (e as Error).message, ...(pairing ? { code: "event_rule_actions" } : {}) }, 422);
 		}
 		throw e;
 	}
@@ -4016,6 +4049,10 @@ app.post("/api/v1/mailboxes/:mailboxId/rules", async (c: AppContext) => {
 
 app.put("/api/v1/mailboxes/:mailboxId/rules/:ruleId", async (c: AppContext) => {
 	const body = UpdateRuleBody.parse(await c.req.json());
+	if (body.trigger !== undefined && body.actions) {
+		const pairing = validateTriggerActions(body.trigger as Parameters<typeof validateTriggerActions>[0], body.actions);
+		if (pairing) return c.json({ error: pairing, code: "event_rule_actions" }, 422);
+	}
 	if (body.actions) {
 		const problem = await ruleTargetProblem(c, body.actions);
 		if (problem) return problem;
@@ -4024,8 +4061,10 @@ app.put("/api/v1/mailboxes/:mailboxId/rules/:ruleId", async (c: AppContext) => {
 		const rule = await c.var.mailboxStub.updateRule(c.req.param("ruleId")!, body as never);
 		return rule ? c.json(rule) : c.json({ error: "Rule not found" }, 404);
 	} catch (e) {
-		if ((e as Error).name === "RuleLimitError") {
-			return c.json({ error: (e as Error).message }, 422);
+		if (isRuleLimitError(e)) {
+			// A new trigger with the rule's old actions is refused in storage: same code as here.
+			const pairing = /can only notify/i.test((e as Error).message ?? "");
+			return c.json({ error: (e as Error).message, ...(pairing ? { code: "event_rule_actions" } : {}) }, 422);
 		}
 		throw e;
 	}
@@ -4066,6 +4105,8 @@ app.post("/api/v1/mailboxes/:mailboxId/rules/preview", async (c: AppContext) => 
 		const problem = validateAction(action);
 		if (problem) return c.json({ error: problem, code: "invalid_action" }, 422);
 	}
+	const pairing = validateTriggerActions(rule.trigger, rule.actions);
+	if (pairing) return c.json({ error: pairing, code: "invalid_action" }, 422);
 	// The same target checks as saving, so a preview never shows a forward or copy that could not happen.
 	const targetProblem = await ruleTargetProblem(c, rule.actions);
 	if (targetProblem) return targetProblem;
@@ -4621,7 +4662,9 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		}
 
 		try {
-			const activeRules = await stub.getEnabledRules();
+			// Rules on events about sent mail never run on incoming mail; leave them
+			// out so their conditions cost incoming mail nothing.
+			const activeRules = ((await stub.getEnabledRules()) as Rule[]).filter((rule) => !isEventTrigger(rule.trigger));
 			if (activeRules.length > 0) {
 				// Lookups only the rules that read them pay for.
 				const used = fieldsUsed(activeRules as Rule[]);
@@ -5184,18 +5227,23 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	/**
 	 * The forward address must be confirmed from the address itself (see
 	 * shared/forward-addresses.ts). A forward set before confirmation existed
-	 * is kept, as confirmed.
+	 * is kept, as confirmed, and the mailbox's people are told that one time.
 	 */
 	let forwardConfirmed = false;
 	if (forwardDecision.target && !trust.failed) {
 		try {
-			const check = await (stub as unknown as {
+			const forwardStub = stub as unknown as {
 				checkSettingsForward(a: string | null): Promise<{ verified: boolean; grandfathered: string | null }>;
-			}).checkSettingsForward(forwardDecision.target);
-			// A forward kept from before is recorded (`grandfathered`); the
-			// one-time notice about it is not sent yet (it waits for approval
-			// of its wording).
+				settleGrandfatherNotice(delivered: boolean): Promise<void>;
+			};
+			const check = await forwardStub.checkSettingsForward(forwardDecision.target);
 			forwardConfirmed = check.verified;
+			// A forward kept from before: tell the mailbox's people, once.
+			if (check.grandfathered) {
+				ctx.waitUntil(
+					notifyGrandfatheredForward(env, { mailbox: mailboxId, target: check.grandfathered }, (d) => forwardStub.settleGrandfatherNotice(d)),
+				);
+			}
 		} catch (e) {
 			console.error(`Forward address check failed for ${mailboxId}:`, (e as Error).message);
 		}

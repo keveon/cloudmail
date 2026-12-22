@@ -189,11 +189,13 @@ The Capability column names what the session needs. A plain word such as `read` 
 | `get_domain_status` | One domain in detail: routing, sending, DKIM, catch-all, the last DNS audit and the DNS records it needs. Does not re-run the audit | admin + `domains:manage` |
 | `list_webhooks` | Outbound webhook endpoints the session can manage, each with its last 10 deliveries; never a secret | `webhooks:manage`; see below |
 | `test_webhook` | Send a sample signed event to one endpoint now and report the delivery | `webhooks:manage`; see below |
+| `get_webhook_engine` | How webhooks are sent: each endpoint's own queue (`shard`) or the shared one (`legacy`), and what is still waiting on each | `webhooks:manage`, administrators only, not with a mailbox-limited token |
 | `list_adapters` | Integrations the deployment offers (Discord so far) and which are installed | `webhooks:manage`; see below |
 | `install_adapter` | Install an integration so connections can be made with it | admin + `webhooks:manage` |
 | `list_connections` | Connections the session can manage (a Discord channel, say); never a credential | `webhooks:manage`; see below |
-| `create_connection` | Make a connection from an adapter's credential (for Discord, the channel webhook URL), for some mailboxes or all | `webhooks:manage`; see below |
+| `create_connection` | Make a connection from an adapter's credential (Discord or Slack webhook URL, Telegram bot token, Teams Workflows URL, ntfy topic URL), for some mailboxes or all | `webhooks:manage`; see below |
 | `test_connection` | Send a sample notification through a connection now and report what the service answered | `webhooks:manage`; see below |
+| `pair_connection` | Telegram: list the chats that messaged the bot, or pair one; nothing is sent until a chat is paired | `webhooks:manage`; see below |
 | `delete_connection` | Delete a connection; rules that notify it stop | `webhooks:manage`; see below |
 | `create_agent_inbox` | New mailbox for an agent, with a token confined to it (secret shown once) | admin + `mailboxes:manage` |
 | `list_agent_inboxes` | Agent inboxes with send mode, allowed recipients and time left | admin + `mailboxes:manage` |

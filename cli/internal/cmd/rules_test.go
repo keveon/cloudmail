@@ -404,3 +404,39 @@ func TestRuleReadsAreNotMutations(t *testing.T) {
 		}
 	}
 }
+
+func TestEventRuleTriggersOnlyNotify(t *testing.T) {
+	notify := api.RuleInput{Name: "Bounces", Trigger: "bounced",
+		Conditions: []api.RuleCondition{{Field: "always", Operator: "is_true"}},
+		Actions:    []api.RuleAction{{Type: "notify", Value: "con_0123456789abcdef01234567"}}}
+	if err := notify.Validate(true); err != nil {
+		t.Fatalf("a bounced rule that notifies should pass: %v", err)
+	}
+	for _, when := range []string{"sent", "bounced", "opened", "followup_due"} {
+		in := api.RuleInput{Name: "x", Trigger: when,
+			Conditions: []api.RuleCondition{{Field: "always", Operator: "is_true"}},
+			Actions:    []api.RuleAction{{Type: "archive"}}}
+		if err := in.Validate(true); err == nil || !strings.Contains(err.Error(), "can only notify") {
+			t.Fatalf("%s rule with archive: want a can-only-notify error, got %v", when, err)
+		}
+	}
+	bad := api.RuleInput{Trigger: "delivered"}
+	if err := bad.Validate(false); err == nil {
+		t.Fatal("an unknown trigger should fail")
+	}
+}
+
+func TestEventRulePreviewRefusedLocally(t *testing.T) {
+	srv, hits := fakeDeployment(t, func(r *http.Request, w http.ResponseWriter) bool {
+		_, _ = w.Write([]byte(`{"scanned":0,"matches":[]}`))
+		return true
+	})
+	e := run(t, srv, "--mailbox", "s@x.com", "rule", "preview", "--when", "sent",
+		"--if", "always:is_true", "--then", "archive")
+	if e == nil || !strings.Contains(e.Error(), "can only notify") {
+		t.Fatalf("want a local can-only-notify error, got %v", e)
+	}
+	if h := hits(); len(h) != 0 {
+		t.Fatalf("the preview should not reach the server: %+v", h)
+	}
+}
