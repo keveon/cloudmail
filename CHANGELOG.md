@@ -28,6 +28,115 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.33.0 - 2026-12-23
+
+### Added
+
+- **Open a GitHub issue from an email.** A new integration, GitHub Issues,
+  and a new rule action, "Create ticket" (`create_ticket:<connection-id>`).
+  A new conversation opens one issue in the repository you pick, and each
+  reply to it is added to that issue as a comment. Copies of a group message
+  make one issue, not one per member. If GitHub does not answer clearly
+  whether it made an issue, CloudMail looks for it before trying again. If it
+  has no way to tell, the ticket fails and asks you to look in the repository
+  before you press Retry. An issue's replies stay in the repository it was
+  opened in, even if you point the connection at another one later. After a
+  year with no new mail in a conversation, a later reply opens a new issue.
+  Install it under Settings →
+  Integrations, then connect a repository with a fine-grained access token
+  that can read and write its issues. "Test" only checks the token and the
+  repository; it opens nothing, and it warns when the repository is public
+  or the token cannot set labels.
+- "Create ticket" never acts on automated mail, mailing lists or mail from
+  GitHub, Linear, Jira and Zendesk, whatever the rule's own "Unless"
+  conditions say, so a ticket system's email cannot open a ticket of its own.
+  The action works on rules for received mail and replies, not on rules for
+  sent, bounced or opened mail.
+- `GET /api/v1/connections/{id}/tickets` lists a connection's recent tickets,
+  and `POST /api/v1/connections/{id}/tickets/{ticketId}/retry` tries a failed
+  one again. Also in the app (Recent tickets), the CLI
+  (`cloudmail connection tickets` and `retry-ticket`, `--repo` on
+  `connection create`), the SDKs and the MCP tools `list_connection_tickets`
+  and `retry_ticket`.
+- A Linear adapter is built but not yet enabled. It is turned on once it has been
+  checked against the real service.
+- If you go back to 1.32.1 after this release, your mail, your other rules and
+  your chat connections keep working. No tickets are opened while you are on
+  1.32.1, and mail that arrives in that time gets no ticket or comment later.
+  Your GitHub connection is listed as Discord there; leave it as it is. After
+  you update again it works as before, and new replies reach their issues.
+
+### Fixed
+
+- An image written with no space before its next attribute
+  (`src="cid:logo"alt="Logo"`) keeps its description in the reader.
+- The daily AI limit for labelling now counts an injection check that had to be
+  asked a second time.
+
+### Changed
+
+- The library that finds a message's own images (parse5) and the build and test
+  tools (Vite, Vitest, PostCSS, Babel and others) move to versions with
+  published fixes, where a compatible one exists.
+
+## 1.32.1 - 2026-12-23 [security]
+
+### Security
+
+- **Security fixes** for deployments with more than one user, and for the check
+  that looks for instructions aimed at the AI in incoming mail. The second
+  applies to every deployment. Update as soon as you can.
+- If you chose your own model for the injection check, it must now give a clear
+  answer. A message counts as suspicious when it doesn't. Models that think
+  before they answer get more room for it, and Settings → System status shows
+  when the check gets no clear answer.
+
+### Fixed
+
+- **A message can no longer grow without end in the reader.** A message
+  sized to the window (`height: 100vh` and every other way of writing it)
+  made the reader's frame grow, which made the message grow, on and on. The
+  frame now notices when a message's height follows its own, stops growing,
+  and lets the rest of the message scroll inside it. Ordinary mail, wide
+  newsletters and mail whose pictures load one by one keep their full
+  height as before. A frame is also never taller than 20,000px; a longer
+  message scrolls for the rest.
+- **Images in a held message show on the Approvals page.** When an agent's
+  message draws an image it attached (a `cid:` image), the approval page now
+  shows that image instead of a broken one. Images from other sites stay
+  blocked. Pictures in the message no longer appear in the list of attached
+  files.
+- Approvals keep attachment names visible after a decision and when an inline
+  image is unavailable. Inline images also resolve when the message uses
+  unquoted image sources or spaces around `src` values, including when the
+  approval was read from the list across mailboxes.
+- **Pictures inside a message show in the reader.** A logo or screenshot that
+  the sender placed in the message itself (a `cid:` image) was a broken
+  picture. The reader draws messages in a sealed frame that carries no
+  sign-in, so the image request was refused. Each such image now has its own
+  signed address, which serves that one image, expires within two days, and is
+  only given out with the message. Nothing to set up, also behind Cloudflare
+  Access.
+- **A stalled injection check no longer costs a message its labels.** Before AI
+  reads a new message, it is checked for instructions aimed at the AI. Now
+  and then Workers AI never answered that check, and after 15 seconds the
+  message was filed as suspicious: no labels, no second look, and an
+  automatic draft with fewer tools. When a check has not answered after 6
+  seconds, a second one now starts beside it and the first answer counts. If
+  both fail, labelling tries the message again.
+- "Label recent mail" stops after three failures in a row instead of spending
+  the day's AI limit on them, and one message that always fails no longer
+  holds up the rest.
+
+### Added
+
+- The API returns each held attachment's `disposition` and `content_id`, and
+  `GET /api/v1/mailboxes/:mailbox/approvals/:id/messages/:m/attachments/:a`
+  downloads one while the approval is pending or failed.
+  The CLI command is `cloudmail approval attachment`. The TypeScript and
+  Python SDK source trees also include `approvals.attachment()`; SDK packages
+  are published separately from the app.
+
 ## 1.31.2 - 2026-12-21 [security]
 
 ### Security

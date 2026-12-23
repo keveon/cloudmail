@@ -82,6 +82,7 @@ var operationCommands = map[string]string{
 	"approveSendApproval":  "approval approve",
 	"rejectSendApproval":   "approval reject",
 	"retrySendApproval":    "approval retry",
+	"getHeldAttachment":    "approval attachment",
 
 	// Branding
 	"getBranding":        "branding show",
@@ -277,6 +278,8 @@ var operationCommands = map[string]string{
 	"retryConnectionDelivery":  "connection retry",
 	"adoptConnection":          "connection adopt",
 	"pairConnection":           "connection pair",
+	"listConnectionTickets":    "connection tickets",
+	"retryConnectionTicket":    "connection retry-ticket",
 
 	// Forward addresses
 	"listForwardAddresses": "forward-address list",
