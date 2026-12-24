@@ -28,6 +28,112 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.34.0 - 2026-12-25
+
+This release is about sending. Messages no longer go out twice or fail without
+you noticing.
+
+### Added
+
+- **A notice when it is not known whether a message was sent.** If the mail
+  service gives no clear answer, a scheduled message, or one sent after the undo
+  delay, is no longer sent again by itself: it could arrive twice. The mailbox
+  says "We don't know if this message was sent" and offers "Send again" and "It
+  was sent". Older messages that never got an answer show it too, and so do
+  messages sent from a phone, over the API, by an agent, or by approving an
+  agent's draft.
+- **A notice when a message couldn't be sent.** When a message is refused after
+  you have closed it, the mailbox shows the reason and a button that opens the
+  draft. Before, only a small icon in Drafts told you.
+- Webhooks: a new event, `message.delivery_unconfirmed`, for messages whose
+  outcome is not known. Don't send again automatically when you get it. An
+  endpoint hears it only after you add it. Webhook settings point out the
+  endpoints that listen for failed sends but not for this one, with a button that
+  adds it.
+
+### Changed
+
+- **Webhooks:** `message.delivery_failed` is no longer sent when it isn't known
+  whether a message went out; `message.delivery_unconfirmed` is. If a program of
+  yours acts on failed sends, add the new event to its endpoint.
+- **API: the state of a scheduled send** (`status` in `GET …/scheduled-sends`):
+  `failed` means refused for good, with the message in Drafts. `pending` with
+  `attempts` above 0 means refused for now, and it will be tried again.
+  `unconfirmed` means that it is not known. Until now only Resend and Amazon SES
+  used it; now it can come with Cloudflare sending too.
+- **API: "Send now"** (`POST …/scheduled-sends/{id}/send-now`) says which it is
+  in `code`, with status 502: `send_failed`, `send_will_retry` (don't send it a
+  second time) or `send_unconfirmed`. A message that was given up on before
+  answers 409 `not_sent`.
+- **API: a message sent with the send, reply or forward calls** whose outcome is
+  not known has `delivery_status: queued` with the reason in `delivery_error`,
+  and an `unconfirmed` entry in `GET …/scheduled-sends`. With Cloudflare sending
+  it was `failed` before.
+- **API: a repeat of a request to queue a message**, with the same
+  `Idempotency-Key`, never sends a message that was undone or cancelled
+  meanwhile. It gets the first answer again or, when that was lost, 409
+  `send_cancelled`.
+- **API: approving a held message** answers 502 with `code: send_unconfirmed`
+  when it is not known whether it was sent. The approval ends as
+  `sent_unconfirmed`, as before.
+- A message that can't be sent as it is (for example an address that isn't set up
+  for sending, a file that is too large, or a blocked recipient) goes back to
+  Drafts at once and tells you why. Before, it was tried three times over
+  several minutes first. Rate limits and other passing problems are still tried
+  again, and the app says that the message is waiting.
+- A scheduled message found more than a day after its time is moved to Drafts
+  with a note instead of being sent late.
+- CLI: webhooks can be set to `message.reply_received` and `followup.due`, and the
+  list says "all" only for an endpoint that has every event.
+
+### Fixed
+
+- Drafts:
+  - Pressing Send while the message was still being saved as a draft could leave
+    a copy in Drafts, where it could be sent a second time. The same could bring
+    back a message you had discarded.
+  - When you clicked Compose, or opened another draft, while still writing, the
+    words typed since the last automatic save were lost. They are now saved in
+    the draft you were writing.
+  - Going to another page, such as Calendar, while writing now closes the message
+    and keeps it in Drafts. Before, it came back empty, or as it was before your
+    last changes.
+  - Editing a draft again right after closing it opens it with your last changes.
+    Before, it could open an older version and save that over the newer one.
+  - A draft that could not be saved offers "Try again" instead of losing the
+    words.
+- Sending and undo:
+  - With the undo delay switched off, a reply left its conversation and the draft
+    of a sent message stayed in Drafts. Both are fixed.
+  - "Undo" and "Send now" say what happened. Both did their work, but the notice
+    never came.
+  - When the connection drops while you press Send, pressing it again sends the
+    message once, not twice, and tells you what became of the first try.
+  - A reply that failed and is opened again from Drafts keeps the address it was
+    written from. Before, it changed to the mailbox's own address.
+  - If sending fails after you have moved on to another message, a notice says so
+    and that the message is in Drafts. Before, the error appeared in the window
+    of the other message.
+- Messages that could go out more than once:
+  - A step of a sequence is no longer sent again when the mail service gave no
+    clear answer. It could repeat every five minutes until one came. That
+    person's sequence now stops, and the copy in Sent says that it is not known
+    whether it went out. It stays stopped, also after "It was sent": to begin
+    again, enroll the person again.
+  - The same for a message that a rule forwards: it could go out up to four
+    times.
+- Scheduled mail, snoozed mail and reminders start again by themselves if a
+  mailbox's timer got stuck.
+- Approving an agent's message tells you when it is not known whether it was
+  sent. Before, it could say "Try sending again", and with Cloudflare sending no
+  copy was in Sent. The same for a message that an agent sends by itself: it is
+  now in Sent before the mail service is asked.
+- Resend and Amazon SES: a bounce reported before the send had finished is no
+  longer shown as sent. When Resend doesn't answer and then refuses a second
+  try, the message counts as unknown, not as not sent.
+- Mail from the web app now always has a plain-text version beside the formatted
+  one.
+
 ## 1.33.1 - 2026-12-23
 
 ### Security
