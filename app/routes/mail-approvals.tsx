@@ -30,11 +30,13 @@ import { conversationLayout, heldAsEmail, listedHeldFiles, searchWithoutApproval
 import { cn } from "~/lib/utils";
 import { errorMessage, showToast } from "~/lib/toast";
 import { confirmAction } from "~/lib/confirm";
+import { approveNotice } from "~/lib/send-now-outcome";
 import { editorBodyHtml } from "~/lib/editor-html";
 import { useApproval, useApprovals, useApproveSend, useEditSend, useRejectSend, useRetrySend } from "~/queries/approvals";
 import { useThreadReplies } from "~/queries/emails";
 import { formatListDate } from "shared/dates";
 import { Folders } from "shared/folders";
+import { stoppedByRefusal } from "shared/send-errors";
 import type { HeldMessage, SendApproval, SendApprovalStatus } from "~/services/api";
 
 /** One word for the list row and the band: how the held message relates to mail. */
@@ -304,7 +306,7 @@ function Detail({
 			close();
 			onDone();
 		} catch (e) {
-			showToast({ kind: "error", message: errorMessage(e, "Could not send it.") });
+			showToast(approveNotice(e));
 		}
 	};
 
@@ -444,10 +446,14 @@ function Detail({
 							{approval.status === "sent_unconfirmed" ? (
 								<p role="alert" className="flex items-start gap-2 rounded-[6px] bg-warning-bg px-3 py-2 text-xs text-warning-text">
 									<AlertTriangle size={13} className="mt-px shrink-0" aria-hidden />
-									Not confirmed: the provider may have delivered it. It won't be sent again. Check Sent before sending anything similar.
+									{stoppedByRefusal(approval.error)
+										? "Not all of these messages were sent. The rest won't be sent by themselves."
+										: "Not confirmed: the provider may have delivered it. It won't be sent again by itself. Check with the recipient before you send it again."}
 								</p>
 							) : null}
-							{approval.error && approval.status !== "rejected" ? (
+							{approval.error && approval.status === "sent_unconfirmed" ? (
+								<p className="break-words px-3 text-xs text-text-secondary">{approval.error}</p>
+							) : approval.error && approval.status !== "rejected" ? (
 								<p role="alert" className="break-words rounded-[6px] bg-destructive-subtle px-3 py-2 text-xs text-destructive">
 									{approval.error}
 								</p>

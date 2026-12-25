@@ -1425,7 +1425,10 @@ const schemas: Record<string, SchemaObject> = {
 		{
 			email_id: str(),
 			send_at: str(),
-			status: strEnum(["pending", "sent", "failed"]),
+			status: strEnum(["pending", "sending", "sent", "failed", "unconfirmed"], {
+				description:
+					"`unconfirmed`: the mail provider gave no clear answer, so it is not known whether the message was sent. It is not sent again automatically; a person decides in the app.",
+			}),
 			attempts: int(),
 			last_error: nullable(str()),
 			subject: nullable(str()),
@@ -2219,6 +2222,9 @@ const PATH_PARAM_DESCRIPTIONS: Record<string, string> = {
 	briefId: "Brief id, from GET /api/v1/me/brief.",
 	domain: "Sending domain, e.g. example.com.",
 };
+
+const UNCONFIRMED_PERSON =
+	" Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.";
 
 const q = (name: string, schema: SchemaObject, description?: string): ParameterObject => ({
 	name,
@@ -4669,6 +4675,13 @@ const routes: RouteDef[] = [
 		tag: "Scheduled sends",
 		summary: "Queued outbound messages",
 		capability: ["read"],
+		query: [
+			q(
+				"status",
+				strEnum(["unconfirmed", "failed"]),
+				"`unconfirmed`: only sends whose outcome is not known and that have had no delivery verdict since. `failed`: only sends given up on in the last seven days whose message is still in Drafts, unchanged. At most 100, newest first. Omit for every entry.",
+			),
+		],
 		responses: { 200: json(arr(ref("ScheduledSend"))) },
 	},
 	{
@@ -4678,7 +4691,7 @@ const routes: RouteDef[] = [
 		tag: "Scheduled sends",
 		summary: "Queue a message (also how Undo Send works)",
 		description:
-			"Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body and delivery sends it as the HTML part: a `text` part, given or rendered from `markdown`, is not kept.",
+			"Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body, and delivery sends it as the HTML part with a plain-text part made from it. A `text` part you give is not kept. A repeat with the same `Idempotency-Key` gets the first answer again for 24 hours, whatever became of the message since; if that answer was never stored and the message was stopped meanwhile (undone, or cancelled), 409 `send_cancelled`. Neither sends it.",
 		capability: SEND,
 		body: {
 			allOf: [
@@ -4712,6 +4725,7 @@ const routes: RouteDef[] = [
 		operationId: "cancelScheduledSend",
 		tag: "Scheduled sends",
 		summary: "Cancel a queued send (Undo)",
+		description: "The message goes to Drafts. For an entry that is already `failed`, whose message is in Drafts, it only takes the entry off the list.",
 		capability: SEND,
 		responses: { 200: json(ref("Status")) },
 		errors: [409],
@@ -4722,9 +4736,39 @@ const routes: RouteDef[] = [
 		operationId: "sendScheduledNow",
 		tag: "Scheduled sends",
 		summary: "Send a queued message immediately",
+		description:
+			"409: the message is already being sent or has gone, or with `code: not_sent` it was given up on before and is in Drafts. 503: over the send cap, it stays queued. 502 with `code: send_will_retry`: refused for a reason that can pass (a rate limit, sending setup in progress), and it is tried again by itself. 502 with `code: send_failed`: refused for good, or on the third try; the message is in Drafts. 502 with `code: send_unconfirmed`: no clear answer from the provider. The message may have been sent, so do not send it again automatically.",
 		capability: SEND,
 		responses: { 200: json(ref("Status")) },
-		errors: [409, 503],
+		errors: [409, 502, 503],
+	},
+	{
+		method: "POST",
+		path: `${MB}/scheduled-sends/:emailId/send-again`,
+		operationId: "sendUnconfirmedAgain",
+		tag: "Scheduled sends",
+		summary: "Send an unconfirmed message once more (signed-in person)",
+		description:
+			"For a message whose status is `unconfirmed` and that has had no delivery verdict since. `attempts` is the entry's `attempts` as listed: the stored message is sent again as it is, once, and any other request made from the same listing answers 409 `already_handled`. 502 `send_unconfirmed`: no clear answer again. 502 `send_refused`: the provider refused, nothing was sent, the message is still unconfirmed." +
+			UNCONFIRMED_PERSON,
+		capability: SEND,
+		body: obj({ attempts: int({ minimum: 0, description: "The entry's `attempts` as listed." }) }, ["attempts"], { additionalProperties: false }),
+		responses: { 200: json(ref("Status")) },
+		errors: [409, 502, 503],
+	},
+	{
+		method: "POST",
+		path: `${MB}/scheduled-sends/:emailId/mark-sent`,
+		operationId: "markUnconfirmedSent",
+		tag: "Scheduled sends",
+		summary: "Record that an unconfirmed message did arrive (signed-in person)",
+		description:
+			"For a message whose status is `unconfirmed`. It becomes `sent`. `attempts` is the entry's `attempts` as listed; 409 `already_handled` when someone has acted on it since." +
+			UNCONFIRMED_PERSON,
+		capability: SEND,
+		body: obj({ attempts: int({ minimum: 0, description: "The entry's `attempts` as listed." }) }, ["attempts"], { additionalProperties: false }),
+		responses: { 200: json(ref("Status")) },
+		errors: [409],
 	},
 
 	// ---- Senders
@@ -5096,7 +5140,7 @@ const routes: RouteDef[] = [
 		bodyOptional: true,
 		body: obj({ revision: int({ minimum: 1, description: "The revision you reviewed. If it has been revised since, 409 and nothing is sent." }) }),
 		description:
-			"Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final).",
+			"Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final). 502 with `code: send_unconfirmed`: the provider gave no clear answer, so the message may have been sent; don't send it again.",
 		capability: SEND,
 		responses: { 200: json(obj({ approval: ref("SendApproval"), result: loose() }, ["approval"])) },
 		errors: [409],

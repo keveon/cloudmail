@@ -21,6 +21,7 @@ import { searchCountSql, searchListSql } from "./search";
 import type { Env } from "../types";
 import { applyMigrations, dropAllTables, mailboxMigrations } from "./migrations";
 import { attachmentKey, rawMessageKey } from "../lib/attachments";
+import { mayHaveBeenSent } from "../lib/provider-send";
 import { isBlockedAttachment } from "../../shared/attachment-types";
 import {
 	beginIdempotent,
@@ -33,6 +34,7 @@ import {
 	type IdempotencyReleaseInput,
 } from "../lib/idempotency-store";
 import * as features from "./features";
+import { alarmRunCompleted, armAlarm, checkAlarmAtStart, keepAlarm } from "./alarm";
 import * as summaries from "./summaries";
 import * as semantic from "./semantic";
 import { semanticIndex } from "../lib/semantic";
@@ -243,6 +245,8 @@ interface EmailData {
 	 * Absent for everything that was not sent by this app.
 	 */
 	delivery_status?: "queued" | "sent" | null;
+	/** Stored before it is sent: its conversation's reminder waits for {@link MailboxDO.messageSent}. */
+	not_sent_yet?: boolean;
 	priority?: "high" | "low" | null;
 	/** Heuristic spam score at delivery; null when the message was never scored. */
 	spam_score?: number | null;
@@ -316,7 +320,30 @@ export class MailboxDO extends DurableObject<Env> {
 		super(state, env);
 		this.db = drizzle(this.ctx.storage, { schema });
 		applyMigrations(this.ctx.storage.sql, mailboxMigrations, this.ctx.storage);
+		this.#healAlarmAtStart();
 	}
+
+	/**
+	 * A recorded alarm that is long overdue may never run, and a mailbox with
+	 * work waiting and no alarm will not start by itself; until something new
+	 * is scheduled nothing would put either right. Checked once per start, off
+	 * the request path; it must never stop the mailbox from opening.
+	 * See ./alarm.ts.
+	 */
+	#healAlarmAtStart(): void {
+		try {
+			this.ctx.waitUntil(
+				checkAlarmAtStart(this.ctx, () => features.nextDeadline(this.ctx)).catch((e) =>
+					console.error("start: alarm check failed:", (e as Error).message),
+				),
+			);
+		} catch (e) {
+			console.error("start: alarm check failed:", (e as Error).message);
+		}
+	}
+
+	/** Set while {@link purge} runs; the alarm does nothing then. */
+	#purging = false;
 
 	/** Opening this object already ran pending migrations. Verify their receipts without reading mail. */
 	async verifiedSchemaVersion(): Promise<string | null> {
@@ -2727,6 +2754,30 @@ export class MailboxDO extends DurableObject<Env> {
 	 * attachments; `scheduled_sends` holds only the delivery state. Undo Send is
 	 * this same mechanism with a short delay.
 	 */
+	/**
+	 * When the message `id` was queued to be sent, and for when; null when there
+	 * is no message by this id. One that was stopped (Undo) is still there, in
+	 * Drafts or wherever it was put since (a sent one keeps its entry): a repeat of the request must not send
+	 * it after all. One in Scheduled without its entry was never stopped; nothing
+	 * would send it, so it gets its entry back.
+	 */
+	async queuedSend(id: string): Promise<{ sendAt: string; queuedAt: number; stopped?: boolean } | null> {
+		const row = this.ctx.storage.sql
+			.exec(`SELECT send_at, created_at FROM scheduled_sends WHERE email_id = ?`, id)
+			.toArray()[0] as { send_at: string; created_at: string } | undefined;
+		if (row) return { sendAt: row.send_at, queuedAt: Date.parse(`${row.created_at.replace(" ", "T")}Z`) };
+		const email = this.ctx.storage.sql.exec(`SELECT folder_id, date FROM emails WHERE id = ?`, id).toArray()[0] as { folder_id: string; date: string | null } | undefined;
+		if (!email) return null;
+		const at = Date.parse(email.date ?? "") || 0;
+		if (email.folder_id === Folders.SCHEDULED) {
+			const sendAt = new Date(at || Date.now()).toISOString();
+			features.recordScheduledSend(this.ctx, id, sendAt, { trackingBaseUrl: null, mailboxId: this.mailboxAddress(), track: null });
+			await features.scheduleNextAlarm(this.ctx);
+			return { sendAt, queuedAt: Date.now() };
+		}
+		return { sendAt: "", queuedAt: at, stopped: true };
+	}
+
 	async createScheduledEmail(
 		email: EmailData,
 		attachments: AttachmentData[],
@@ -2739,11 +2790,17 @@ export class MailboxDO extends DurableObject<Env> {
 		tracking?: { trackingBaseUrl?: string | null; mailboxId?: string | null; track?: boolean | null },
 	) {
 		await this.createEmail(Folders.SCHEDULED, { ...email, read: true }, attachments);
-		features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
-			trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
-			mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
-			track: tracking?.track ?? null,
-		});
+		try {
+			features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
+				trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
+				mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
+				track: tracking?.track ?? null,
+			});
+		} catch (e) {
+			// Nothing would send it. The caller hears that it was not queued.
+			trash.deleteOrTrash(this.ctx, [email.id], { permanent: true });
+			throw e;
+		}
 		await features.scheduleNextAlarm(this.ctx);
 		return { email_id: email.id, send_at: sendAtIso, status: "pending" };
 	}
@@ -2773,6 +2830,34 @@ export class MailboxDO extends DurableObject<Env> {
 			// drain it even when nothing else is pending.
 			await features.scheduleNextAlarm(this.ctx).catch(() => {});
 		}
+	}
+
+	/** A person asks for an unconfirmed message to be sent once more. See features.sendUnconfirmedAgain. */
+	async sendUnconfirmedAgain(emailId: string, expectAttempts?: number) {
+		try {
+			return await features.sendUnconfirmedAgain(this.ctx, this.env, emailId, {
+				checkRateLimit: () => this.checkSendRateLimit(),
+				expectAttempts,
+			});
+		} finally {
+			this.queueWebhookFlush();
+			await features.scheduleNextAlarm(this.ctx).catch(() => {});
+		}
+	}
+
+	/** A person says an unconfirmed message did arrive. See features.markUnconfirmedSent. */
+	async markUnconfirmedSent(emailId: string, expectAttempts?: number) {
+		return features.markUnconfirmedSent(this.ctx, emailId, expectAttempts);
+	}
+
+	/** Sends given up on in the last week that nobody has dealt with: what the app's notice lists. */
+	async listFailedSends() {
+		return features.listFailedSends(this.ctx);
+	}
+
+	/** Sends with no clear answer and no verdict since: what the app's notice lists. */
+	async listUnconfirmedSends() {
+		return features.listUnconfirmedSends(this.ctx);
 	}
 
 	/** A feedback-loop complaint about a message this mailbox sent. See features.recordComplaint. */
@@ -2822,6 +2907,23 @@ export class MailboxDO extends DurableObject<Env> {
 	}
 
 	/**
+	 * A person's sequence ended with a step whose outcome is not known. Kept by
+	 * itself, for good: the delivery history is thinned out after a while, and a
+	 * stopped sequence must not go on because of that.
+	 */
+	async stopSequence(enrollmentId: string) {
+		await this.ctx.storage.put(`sequence-stopped:${enrollmentId}`, Date.now());
+	}
+
+	/**
+	 * Asked before each step, so that a sequence stays stopped also when the write
+	 * in its own data failed. "It was sent" and later reports don't change it.
+	 */
+	async isSequenceStopped(enrollmentId: string): Promise<boolean> {
+		return (await this.ctx.storage.get(`sequence-stopped:${enrollmentId}`)) !== undefined;
+	}
+
+	/**
 	 * Record what actually happened when a message was handed to the provider.
 	 *
 	 * The send routes answer `202 {"status":"sent"}` and write the Sent copy
@@ -2841,6 +2943,14 @@ export class MailboxDO extends DurableObject<Env> {
 		const result = features.recordDelivery(this.ctx, emailId, outcome);
 		this.queueWebhookFlush();
 		return result;
+	}
+
+	/** A message stored with `not_sent_yet` went out, or may have: the reminder of its conversation starts over from it. */
+	async messageSent(id: string) {
+		const row = this.ctx.storage.sql.exec(`SELECT thread_id FROM emails WHERE id = ?`, id).toArray()[0] as { thread_id: string | null } | undefined;
+		if (row && followups.onEmailStored(this.ctx, { id, folder_id: Folders.SENT, thread_id: row.thread_id }) === "reset") {
+			await features.scheduleNextAlarm(this.ctx);
+		}
 	}
 
 	/**
@@ -3081,6 +3191,10 @@ export class MailboxDO extends DurableObject<Env> {
 			version: version ?? 0,
 			inboxUnread: counts.n,
 			inboxUnreadHighPriority: counts.high,
+			// Sends with no clear answer that a person has not dealt with yet; the
+			// app shows a notice while this is above zero. One indexed count.
+			sendsUnconfirmed: features.countUnconfirmedSends(this.ctx),
+			sendsFailed: features.countFailedSends(this.ctx),
 		};
 	}
 
@@ -3323,7 +3437,8 @@ export class MailboxDO extends DurableObject<Env> {
 				result =
 					job.kind === "notify" ? await this.#runNotifyJob(job) : job.kind === "ticket" ? await this.#runTicketJob(job) : await this.#runForwardJob(job);
 			} catch (e) {
-				result = { outcome: "retry", error: (e as Error).message };
+				// A forward that may have gone out is not sent a second time.
+				result = { outcome: mayHaveBeenSent(e) ? "failed" : "retry", error: (e as Error).message };
 			}
 			const status = automationJobs.finishJob(this.ctx, job, result, Date.now());
 			if (status !== "done") console.log(`rule job ${job.id}: ${status}${result.error ? ` (${result.error})` : ""}`);
@@ -3687,6 +3802,7 @@ export class MailboxDO extends DurableObject<Env> {
 	 * others, and the alarm is always re-armed for whatever remains outstanding.
 	 */
 	async alarm(): Promise<void> {
+		if (this.#purging) return;
 		try {
 			features.processDueSnoozes(this.ctx);
 			// A snooze that ended put its message back in a folder.
@@ -3904,6 +4020,8 @@ export class MailboxDO extends DurableObject<Env> {
 		if (moreRetention) await this.#armRetentionContinuation();
 		if (triageMore) await summaries.armAlarmAt(this.ctx, Date.now() + triage.TRIAGE_DELAY_MS);
 		if (pushMore !== null) await summaries.armAlarmAt(this.ctx, pushMore);
+		// The run reached its end: timed work is running again. See ./alarm.ts.
+		await alarmRunCompleted(this.ctx);
 	}
 
 	// ── Retention ──────────────────────────────────────────────────
@@ -3927,9 +4045,7 @@ export class MailboxDO extends DurableObject<Env> {
 	/** Fire the alarm soon to continue a purge; never pushes back an earlier one. */
 	async #armRetentionContinuation(): Promise<void> {
 		await this.ctx.storage.put(RETENTION_PENDING_KEY, true);
-		const when = Date.now() + RETENTION_CONTINUE_MS;
-		const existing = await this.ctx.storage.getAlarm();
-		if (existing === null || when < existing) await this.ctx.storage.setAlarm(when);
+		await armAlarm(this.ctx, Date.now() + RETENTION_CONTINUE_MS);
 	}
 
 	/**
@@ -4345,6 +4461,30 @@ export class MailboxDO extends DurableObject<Env> {
 	 * the state a brand-new mailbox would be in, seeded folders included.
 	 */
 	async purge(): Promise<string[]> {
+		// No new alarm run may start while the mailbox is being emptied: the
+		// steps wait on other services, and an alarm that came due in between
+		// would send or file mail that is about to be deleted. (A run already
+		// in progress when this begins finishes what it had claimed.)
+		this.#purging = true;
+		const giveBack = await keepAlarm(this.ctx);
+		try {
+			return await this.#purge();
+		} catch (e) {
+			// The mailbox still exists. Whatever it had waiting needs its alarm back.
+			await giveBack().catch(() => {});
+			await features.scheduleNextAlarm(this.ctx).catch(() => {});
+			throw e;
+		} finally {
+			this.#purging = false;
+		}
+	}
+
+	async #purge(): Promise<string[]> {
+		try {
+			await this.ctx.storage.deleteAlarm();
+		} catch (e) {
+			console.error("purge: deleteAlarm failed:", (e as Error).message);
+		}
 		// Vectors first: dropping the tables below bypasses the delete trigger
 		// that normally queues them, and afterwards nothing knows their ids.
 		// Covers mailbox delete, agent inbox expiry and account deletion, which
@@ -4524,7 +4664,7 @@ export class MailboxDO extends DurableObject<Env> {
 
 		// An inbound reply cancels a follow-up reminder in its thread; replying
 		// again yourself restarts it. Never throws. See ./followups.ts.
-		if (followups.onEmailStored(this.ctx, {
+		if (!email.not_sent_yet && followups.onEmailStored(this.ctx, {
 			id: email.id,
 			folder_id: folderId,
 			thread_id: email.thread_id ?? null,
