@@ -4,7 +4,7 @@
 import DOMPurify from "dompurify";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useThemeStore } from "~/hooks/useThemeStore";
-import { buildEmailDocument } from "~/lib/email-document";
+import { buildEmailDocument, MAX_FRAME_HEIGHT } from "~/lib/email-document";
 
 /*
  * The document itself — its CSS, its CSP, the fit-and-measure script — moved to
@@ -84,6 +84,14 @@ export default function EmailIframe({
 }: EmailIframeProps) {
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const [height, setHeight] = useState(autoSize ? 100 : 0);
+	/*
+	 * Every document gets a frame of its own (the `key` below), never a second
+	 * `srcdoc` in the same one. Chromium loses the layout of a document that
+	 * replaces another before that one has loaded: every size in it is 0, so it
+	 * stays blank and reports only its padding as its height. Two sets within
+	 * about 20 ms are enough, such as a theme that settles as a message opens.
+	 */
+	const [doc, setDoc] = useState<{ id: number; html: string } | null>(null);
 	// Reached the cap: from here the frame is fixed at it and scrolls inside.
 	const capped = !!autoSize && maxHeight !== undefined && height >= maxHeight;
 	const sizing = autoSize && !capped;
@@ -110,7 +118,11 @@ export default function EmailIframe({
 				typeof event.data.height === "number" &&
 				event.data.height > 0
 			) {
-				setHeight(maxHeight === undefined ? event.data.height : Math.min(event.data.height, maxHeight));
+				// Clamped here as well as in the frame: the frame runs the sender's
+				// document, so its word on how tall it is cannot be the only bound.
+				// A caller's own cap (approvals) applies on top.
+				const reported = Math.min(Math.ceil(event.data.height), MAX_FRAME_HEIGHT);
+				setHeight(maxHeight === undefined ? reported : Math.min(reported, maxHeight));
 			}
 		},
 		[autoSize, maxHeight],
@@ -122,8 +134,7 @@ export default function EmailIframe({
 	}, [handleMessage]);
 
 	useEffect(() => {
-		const iframe = iframeRef.current;
-		if (!iframe || !body) return;
+		if (!body) return;
 
 		const cleanBody = DOMPurify.sanitize(body, {
 			USE_PROFILES: { html: true },
@@ -136,22 +147,23 @@ export default function EmailIframe({
 
 		// Use srcdoc so the iframe is truly sandboxed (no same-origin access).
 		// We can't use doc.write() because that requires allow-same-origin.
-		iframe.srcdoc = buildEmailDocument({
+		const html = buildEmailDocument({
 			cleanBody,
 			autoSize: sizing,
 			allowRemoteImages,
 			padding,
 			theme: resolvedTheme === "dark" ? "dark" : "light",
 		});
+		setDoc((current) => (current?.html === html ? current : { id: (current?.id ?? 0) + 1, html }));
 		// `resolvedTheme` is a dependency: the document is a string baked at effect
-		// time, so switching theme has to rebuild and reassign `srcdoc`.
+		// time, so switching theme has to rebuild it.
 	}, [body, sizing, allowRemoteImages, padding, resolvedTheme]);
-
-
 
 	return (
 		<iframe
+			key={doc?.id ?? 0}
 			ref={iframeRef}
+			srcDoc={doc?.html}
 			className="block w-full border-0"
 			style={autoSize ? { height: `${height}px` } : { height: "100%" }}
 			/*
