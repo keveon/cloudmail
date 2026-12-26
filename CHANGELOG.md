@@ -28,6 +28,46 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.35.0 - 2026-12-26
+
+### Added
+
+- **The app says when your AI gateway fails, and why.** Settings → System status
+  checks the active gateway: whether it refuses the key, can't be reached, doesn't
+  offer the model you chose, or is over its limit, with what to do about it.
+  Settings → AI providers shows the same reason next to the gateway. Before, a
+  refused key could go unnoticed for days, because most features kept working on
+  Workers AI.
+
+### Changed
+
+- The tools that build and deploy the app are updated to versions without known
+  security problems (wrangler, the Cloudflare plugin for Vite, the test tools).
+  None of them runs in the deployed app. If you deploy from your own computer, you
+  need Node.js 22.19 or newer; Cloudflare's builds and the update workflow have it.
+
+### Fixed
+
+- **Edit on a message that waits for approval** could replace the whole app with
+  "Something went wrong". It happened mostly on the first edit after the page
+  was opened.
+- When the editor, the compose window or the agent can't be loaded, for example
+  after an update while the tab was open, only that part says so and offers a
+  reload. The rest of the page stays as it is, and a text can still be read and
+  changed as HTML.
+- The error page keeps the dark theme.
+- The assistant tells you why it can't answer when the AI gateway refuses its key,
+  can't be reached or is paused. Before, it stopped without a useful message.
+- A new key for an AI gateway is used within half a minute. Before, a gateway
+  that had refused the old key could stay paused for up to 5 more minutes.
+
+## 1.34.1 - 2026-12-25
+
+### Changed
+
+- Requests to sign in, and others that work without signing in, are refused when
+  they are too large, without being read to the end.
+
 ## 1.34.0 - 2026-12-25
 
 This release is about sending. Messages no longer go out twice or fail without
