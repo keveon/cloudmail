@@ -96,7 +96,7 @@ import {
 } from "../../shared/rules";
 import { requestForwardConfirmation } from "../lib/forward-notice";
 import { MAX_FOLLOWUP_SECONDS } from "../../shared/followups";
-import { UNIFIED_MAILBOX_CAP } from "../../shared/products";
+import { UNIFIED_CURSOR_MAX, UNIFIED_MAILBOX_CAP } from "../../shared/products";
 import { MARKDOWN_MAX_CHARS } from "../../shared/markdown-email";
 import { listProducts } from "../lib/products";
 import { InvalidCursorError, listUnified, mailboxesForProducts } from "../lib/unified-inbox";
@@ -1002,7 +1002,7 @@ export class EmailMCP extends McpAgent<Env> {
 				starred: z.boolean().optional().describe("Only starred messages"),
 				limit: limitParam(20),
 				page: pageParam,
-				cursor: z.string().max(4000).optional().describe('Only with mailboxId "*": next_cursor from the previous call.'),
+				cursor: z.string().max(UNIFIED_CURSOR_MAX).optional().describe('Only with mailboxId "*": next_cursor from the previous call.'),
 				product: z.array(z.string()).max(20).optional().describe('Only with mailboxId "*": product ids or slugs from list_products to narrow to.'),
 			},
 			ANNOTATIONS.readOnly,
@@ -1890,6 +1890,9 @@ export class EmailMCP extends McpAgent<Env> {
 					revision: outcome.approval.revision,
 					recipients: outcome.approval.recipients,
 					subject: outcome.approval.subject,
+					...((outcome.approval.payload as { batch?: { editUnchecked?: true } }).batch?.editUnchecked
+						? { edit_unchecked: true, note: "The draft check gave no answer in time, so the text was saved as you wrote it and the user is told that it was not checked. Read it once more yourself: it must hold only the message, no notes about the drafting." }
+						: {}),
 					message: "Revised. The same item in Pending approval now shows this version; the user still has to approve it. Tell the user; do not send another copy.",
 				});
 			},
@@ -2087,7 +2090,7 @@ export class EmailMCP extends McpAgent<Env> {
 				mailboxId: mailboxParam,
 				slug: z.string().min(1).describe("Template slug from list_templates"),
 				to: z.string().email().describe("Recipient email address"),
-				variables: z.record(z.string()).default({}).describe('Values for the template\'s {{placeholders}}, e.g. {"first_name": "Ada"}'),
+				variables: z.record(z.string(), z.string()).default({}).describe('Values for the template\'s {{placeholders}}, e.g. {"first_name": "Ada"}'),
 				idempotency_key: idempotencyKeyParam,
 			},
 			ANNOTATIONS.send,
@@ -2504,7 +2507,7 @@ export class EmailMCP extends McpAgent<Env> {
 				sequence_id: z.string().min(1).max(100).describe("Sequence id from list_sequences"),
 				person: z.string().email().describe("The person's email address"),
 				name: z.string().max(200).optional().describe("Their display name, for {{name}}; defaults to the address's local part"),
-				variables: z.record(z.string().max(2000)).optional().describe("Extra values for the step templates' {{placeholders}}"),
+				variables: z.record(z.string(), z.string().max(2000)).optional().describe("Extra values for the step templates' {{placeholders}}"),
 				skip_steps: z.array(z.number().int().min(1)).max(50).optional().describe("Step orders to leave out"),
 				idempotency_key: idempotencyKeyParam,
 			},
