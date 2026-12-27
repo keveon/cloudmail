@@ -791,6 +791,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mailboxes/{mailboxId}/look": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Change a mailbox's picture and internal name
+         * @description Shown inside the app to everyone with the mailbox, never to recipients. Omitted fields are unchanged. Any kind here removes an uploaded picture; to set one, upload it. look is null when nothing is chosen.
+         */
+        put: operations["updateMailboxLook"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/look/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A mailbox's uploaded picture */
+        get: operations["getMailboxLookImage"];
+        /**
+         * Upload a mailbox's picture, base64
+         * @description PNG, JPEG or WebP, up to 256 KB. Square works best.
+         */
+        put: operations["putMailboxLookImage"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mailboxes/{mailboxId}/state": {
         parameters: {
             query?: never;
@@ -2595,7 +2636,7 @@ export interface paths {
         head?: never;
         /**
          * Edit a pending held message; the result replaces what will be sent
-         * @description Single-message approvals only. A new body passes the same verifier an agent's does, and the verified result is stored and returned, so the preview stays exactly what approve sends. Pass `revision` so an edit never lands on a version you have not seen. Same deciding rules as approve.
+         * @description Single-message approvals only. A new body passes the same draft check an agent's does, and the result is stored and returned, so the preview stays exactly what approve sends. If the check gives no answer within 10 seconds, the text is stored as written and `edit_unchecked` is true. Pass `revision` so an edit never lands on a version you have not seen. Same deciding rules as approve.
          */
         patch: operations["editSendApproval"];
         trace?: never;
@@ -2651,7 +2692,7 @@ export interface paths {
         put?: never;
         /**
          * Revise your own pending send in place
-         * @description For the credential that asked for the send (the same API token or OAuth app that got `pending_approval`): replace its recipients, subject or body. The same item is updated and its `revision` goes up; it stays pending and a person still approves it. Not a decision, so `approvals:manage` is not needed, and a different credential gets 403. The body passes the same verifier as a fresh send, and agent-inbox recipient limits apply. Single-message approvals only.
+         * @description For the credential that asked for the send (the same API token or OAuth app that got `pending_approval`): replace its recipients, subject or body. The same item is updated and its `revision` goes up; it stays pending and a person still approves it. Not a decision, so `approvals:manage` is not needed, and a different credential gets 403. The body passes the same draft check as a fresh send, and agent-inbox recipient limits apply. If the check gives no answer within 10 seconds, the text is stored as written and `edit_unchecked` is true. Single-message approvals only.
          */
         post: operations["reviseSendApproval"];
         delete?: never;
@@ -5470,7 +5511,25 @@ export interface components {
             email: string;
             name: string;
             domain?: string;
+            look?: components["schemas"]["MailboxLook"] | null;
             settings?: components["schemas"]["MailboxSettings"];
+        };
+        MailboxLook: {
+            /** @description Internal name. Never sent; the From name is settings.fromName. */
+            name: string | null;
+            /**
+             * @description auto: an icon chosen from the address.
+             * @enum {string}
+             */
+            kind: "auto" | "icon" | "text" | "image";
+            /** @enum {string|null} */
+            icon: "support" | "hello" | "ops" | "tech" | "team" | "people" | "billing" | "sales" | "marketing" | "security" | "legal" | "updates" | "test" | "bot" | "shop" | "mail" | "star" | "heart" | "home" | "globe" | "rocket" | "camera" | "book" | "calendar" | "truck" | "gift" | "music" | "code" | "phone" | "flag" | "lightbulb" | "graduation" | null;
+            /** @description One or two letters, or an emoji. */
+            text: string | null;
+            /** @description Hex. Null: the domain's colour. */
+            color: string | null;
+            /** @description Path of the uploaded picture; needs access to the mailbox. */
+            imageUrl: string | null;
         };
         /** @description Resolved mailbox settings. */
         MailboxSettings: {
@@ -6029,6 +6088,8 @@ export interface components {
             } & {
                 [key: string]: unknown;
             })[];
+            /** @description true: the draft check gave no answer when the text was last changed, so it was stored as written. A signed-in person has to approve it; an API token gets 403 `person_required`. Saving the text again checks it again. */
+            edit_unchecked?: boolean;
             /** @description A pending single message can be edited with PATCH, or revised by its requester with POST …/revise. */
             editable?: boolean;
             /** @description 1 when stored, +1 per edit or revision. Pass it to approve so a newer version is never sent unseen. */
@@ -8612,6 +8673,112 @@ export interface operations {
                 };
                 content?: never;
             };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateMailboxLook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: string | null;
+                    /** @enum {string} */
+                    kind?: "auto" | "icon" | "text";
+                    /** @enum {string|null} */
+                    icon?: "support" | "hello" | "ops" | "tech" | "team" | "people" | "billing" | "sales" | "marketing" | "security" | "legal" | "updates" | "test" | "bot" | "shop" | "mail" | "star" | "heart" | "home" | "globe" | "rocket" | "camera" | "book" | "calendar" | "truck" | "gift" | "music" | "code" | "phone" | "flag" | "lightbulb" | "graduation" | null;
+                    /** @description One or two letters, or an emoji. */
+                    text?: string | null;
+                    color?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        look: components["schemas"]["MailboxLook"] | null;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getMailboxLookImage: {
+        parameters: {
+            query?: {
+                /** @description Version, from imageUrl. Lets the response be cached. */
+                v?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The picture */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/*": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putMailboxLookImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    content: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        look: components["schemas"]["MailboxLook"] | null;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];

@@ -28,6 +28,51 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.36.0 - 2026-12-27
+
+### Added
+
+- **Mailboxes are grouped by domain.** The Mailboxes page shows a section for each
+  domain, with the logo and name from Settings → Products, its unread total, and a
+  tile for each mailbox. A tile's icon shows what the address is for, such as
+  support, billing or a person. Sections fold. With nine or more mailboxes there
+  is also a search box, and buttons to show one domain.
+- **Pin the mailboxes you use most.** The menu on a tile keeps a mailbox at the top
+  of the page, the side pane and the mailbox switcher. Hiding a mailbox moved into
+  the same menu. Pins and folded domains are kept in your browser.
+- **Choose a picture for each mailbox.** "Picture and name" in a tile's menu, or
+  Mailbox settings → Identity, sets an icon, one or two letters, an emoji or your
+  own picture, with a colour and an internal name. Everyone with the mailbox sees
+  them; the people you email never do. The picture also shows in All inboxes and
+  its search, where it says which mailbox a message is in, and in ⌘K, Calendar,
+  Contacts and the From field. It needs permission to manage the mailbox.
+  The API has `PUT /api/v1/mailboxes/{mailboxId}/look`.
+- The side pane and the mailbox switcher are grouped the same way, so a long
+  address no longer hides which domain it is on. The switcher has a search box and
+  shows unread mail.
+
+### Changed
+
+- The library that checks requests and settings (zod) is updated to version 4.
+  Lists that are too long take much less memory to refuse. Nothing you send or
+  store has to change.
+- **Changing a message that waits for approval** no longer fails when the AI
+  check of its text doesn't answer. It waits at most 10 seconds. The new text is
+  then saved as written, and the Approvals page says that it was not checked. The
+  API and MCP say so with `edit_unchecked`. A program, such as an API token with
+  `approvals:manage`, can no longer approve such a message: a signed-in person
+  has to. A message that would go out without approval is still refused when the
+  check doesn't answer.
+- The log no longer reports dropped `message.received` events as an error when
+  nothing listens for them. It now warns when events wait longer than an hour
+  although a webhook or the event stream is on.
+
+### Fixed
+
+- **All inboxes and the unread total left out mailboxes after the first 20.** The
+  total now counts every mailbox. All inboxes shows up to 60 at once, and still
+  says when some are left out.
+
 ## 1.35.0 - 2026-12-26
 
 ### Added
