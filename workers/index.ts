@@ -127,7 +127,7 @@ import {
 } from "./lib/mailbox";
 import { tokenScopeGuard } from "./lib/token-scope-guard";
 import { mailboxLookRoutes } from "./routes/mailbox-looks";
-import { allLooks, publicLook } from "./lib/mailbox-looks";
+import { allDomainLooks, allLooks, domainLookKey, publicDomainLook, publicLook } from "./lib/mailbox-looks";
 import { purgeMailbox, purgeMailboxAuditLog } from "./lib/mailbox-purge";
 import { agentInboxRoutes } from "./routes/agent-inboxes";
 import { forgetAgentInboxForMailbox } from "./lib/agent-inboxes";
@@ -227,6 +227,7 @@ import { routeInbound, routeTargets } from "./lib/inbound-routing";
 import { groupRoutes } from "./routes/groups";
 import {
 	aliasRoutes,
+	domainLookRoutes,
 	domainsRoutes,
 	loadStoredDomains,
 	aliasOwnerOf,
@@ -697,7 +698,9 @@ app.use("/api/v1/ai/providers", requireAiAdmin, requireAiPerson);
 // Idempotency-Key on instance-level creates (keys in AuthDO). See ./lib/idempotency.ts.
 mountIdempotency(app, INSTANCE_IDEMPOTENT_ROUTES);
 
-// Domain management and mailbox aliases. See workers/routes/domains.ts.
+// A domain's picture is for anyone with one of its mailboxes; the rest of
+// domain management needs `domains:manage`. See workers/routes/domains.ts.
+app.route("/api/v1/domains", domainLookRoutes);
 app.route("/api/v1/domains", domainsRoutes);
 app.route("/api/v1/mailboxes", aliasRoutes);
 // A mailbox's picture and internal name. See workers/routes/mailbox-looks.ts.
@@ -1860,16 +1863,26 @@ app.delete("/api/v1/access/:kind/:id", requireAdmin, async (c) => {
 
 app.get("/api/v1/mailboxes", async (c) => {
 	const requestedDomain = c.req.query("domain");
-	const [allMailboxes, looks] = await Promise.all([listMailboxes(c.env.BUCKET), allLooks(c.env)]);
+	const [allMailboxes, looks, domainLooks] = await Promise.all([
+		listMailboxes(c.env.BUCKET),
+		allLooks(c.env),
+		allDomainLooks(c.env),
+	]);
 
 	// The bucket is shared across domains, so every mailbox is annotated with the
-	// domain it belongs to and callers can narrow to a single zone.
-	const annotated = allMailboxes.map((m) => ({
-		...m,
-		name: m.id,
-		domain: domainOfAddress(m.email),
-		look: publicLook(m.id, looks[m.id.toLowerCase()]),
-	}));
+	// domain it belongs to and callers can narrow to a single zone. The domain's
+	// own look rides along: it shows on every mailbox of the domain, to everyone
+	// who can see them — the admin-only domains list is not the only place.
+	const annotated = allMailboxes.map((m) => {
+		const domain = domainOfAddress(m.email);
+		return {
+			...m,
+			name: m.id,
+			domain,
+			look: publicLook(m.id, looks[m.id.toLowerCase()]),
+			domainLook: publicDomainLook(domain, domainLooks[domainLookKey(domain)]),
+		};
+	});
 
 	// Hide mailboxes on domains this deployment no longer serves. Their settings
 	// may still sit in the bucket from a previous deployment, but opening one
